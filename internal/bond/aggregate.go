@@ -34,11 +34,7 @@ func (e *Engine) aggregates(pkt []byte) bool {
 
 // aggLimit is the largest frames payload of one datagram on p.
 func (p *path) aggLimit() int {
-	mtu := p.mtu
-	if mtu == 0 {
-		mtu = MinPathMTU
-	}
-	return mtu - DatagramOverhead
+	return p.maxDatagram() - DatagramOverhead
 }
 
 // addAgg queues a small IP frame on p; a full batch is sent at once.

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zyndata/cross-stream/internal/wire"
@@ -41,6 +42,8 @@ type Engine struct {
 	cfg   Config
 	start time.Time
 	wake  chan struct{}
+	// ipLimit is ipLimitLocked() at the last Tick (CachedIPLimit).
+	ipLimit atomic.Int32
 
 	mu       sync.Mutex
 	paths    map[uint8]*path
@@ -51,6 +54,7 @@ type Engine struct {
 	rtq      []queued // priority: critical packets, real-time ones in min_latency
 	rtx      []*sentPacket
 	relq     []queued // reliable payloads (stream frames): never dropped
+	relctl   []queued // reliable payloads without stream data (OPEN, WINDOW...): before relq
 	relBytes int      // bytes in relq
 	relTurn  bool     // the reliable queue sends next when both have packets
 	room     chan struct{}
@@ -85,6 +89,7 @@ func New(cfg Config) *Engine {
 		e.nextSeq = binary.BigEndian.Uint32(b[:])
 	}
 	e.recv.buf = make(map[uint32]held)
+	e.ipLimit.Store(int32(e.ipLimitLocked()))
 	return e
 }
 
@@ -318,31 +323,17 @@ func (e *Engine) PathState(id uint8) (State, bool) {
 	return Dead, false
 }
 
-// TunnelMTU is the largest IP packet that fits every live probed path.
-func (e *Engine) TunnelMTU() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.tunnelMTU()
-}
-
-func (e *Engine) tunnelMTU() int {
-	m := e.cfg.MaxTunnelMTU
-	for _, p := range e.order {
-		if p.state != Dead && p.mtu > 0 {
-			m = min(m, p.mtu-IPOverhead)
-		}
-	}
-	return max(m, MinTunnelMTU)
-}
-
 // Stats returns a snapshot of all paths and counters.
 func (e *Engine) Stats() Stats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.cfg.Now()
-	st := Stats{Queue: len(e.queue) + len(e.rtq) + len(e.rtx) + len(e.relq), Reliable: e.relBytes, Reorder: len(e.recv.buf), Skipped: e.recv.skipped,
+	st := Stats{Queue: len(e.queue) + len(e.rtq) + len(e.rtx) + len(e.relq) + len(e.relctl), Reliable: e.relBytes, Reorder: len(e.recv.buf), Skipped: e.recv.skipped,
 		Dropped: e.dropped, Delivered: e.recv.delivered, Dups: e.recv.dups, Late: e.recv.late, TunnelMTU: e.tunnelMTU(),
 		Mode: e.mode.String(), Redundancy: e.redundancy.String(), Redundant: e.redundant(now), Aggregate: !e.noAggregate}
+	for _, q := range e.relctl {
+		st.Reliable += len(q.pkt)
+	}
 	for _, p := range e.order {
 		st.Paths = append(st.Paths, p.stats(now))
 	}

@@ -27,6 +27,10 @@ type ModeInputs struct {
 	PathsAlive int           // connected relays
 	Session    bool          // a session with the server exists
 	Silence    time.Duration // since the last valid packet from the server
+	// Woke: the first observation after a sleep (tick gap >= WakeGap).
+	// Silence and the CONNECTING timeout then count from the wake: the
+	// handshake gets its normal backoff before DIRECT's 30 s probes.
+	Woke bool
 }
 
 // TunnelUp reports a live session.
@@ -40,6 +44,7 @@ type ModeMachine struct {
 
 	mode  Mode
 	since time.Time // when the current mode started
+	woke  time.Time // last wake from sleep (zero = none)
 }
 
 // Mode returns the current mode and since when it holds.
@@ -56,6 +61,9 @@ func (m *ModeMachine) Mode() (Mode, time.Time) {
 func (m *ModeMachine) Update(now time.Time, in ModeInputs) (Mode, bool) {
 	if m.mode == "" {
 		m.mode, m.since = ModeOffline, now
+	}
+	if in.Woke {
+		m.woke = now
 	}
 	start := m.mode
 	for range 4 {
@@ -79,11 +87,11 @@ func (m *ModeMachine) next(now time.Time, in ModeInputs) Mode {
 		if in.TunnelUp() {
 			return ModeBonded
 		}
-		if m.DirectEnabled && now.Sub(m.since) >= ConnectTimeout {
+		if m.DirectEnabled && min(now.Sub(m.since), now.Sub(m.woke)) >= ConnectTimeout {
 			return ModeDirect
 		}
 	case ModeBonded:
-		if in.Silence >= BondedLoss {
+		if min(in.Silence, now.Sub(m.woke)) >= BondedLoss { // time asleep is not silence
 			if m.DirectEnabled {
 				return ModeDirect
 			}

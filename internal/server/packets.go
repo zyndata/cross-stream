@@ -251,9 +251,12 @@ func (s *Server) uplink(hs *hubSession, pkt []byte) {
 	}
 }
 
-// tunLoop sends packets read from the TUN to the hub owning their destination.
+// tunLoop sends packets read from the TUN to the hub owning their
+// destination. One that no live path of the hub can carry goes in fragments
+// or gets an ICMP "fragmentation needed" back (oversize).
 func (s *Server) tunLoop() {
 	buf := make([]byte, 65535)
+	scratch := make([]byte, 65535)
 	fails := 0
 	for {
 		n, err := s.o.TUN.Read(buf)
@@ -277,6 +280,10 @@ func (s *Server) tunLoop() {
 		hs := s.byIP[netip.AddrFrom4([4]byte(pkt[16:20]))]
 		s.mu.Unlock()
 		if hs == nil {
+			continue
+		}
+		if lim := hs.sess.Bond().CachedIPLimit(); n > lim {
+			s.oversize(hs, pkt, lim, scratch)
 			continue
 		}
 		hs.sess.SendIP(pkt)

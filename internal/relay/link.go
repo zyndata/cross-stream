@@ -58,6 +58,7 @@ func listen(ctx context.Context, b Binder, n Network, ip netip.Addr) (*net.UDPCo
 	if err != nil {
 		return nil, fmt.Errorf("relay %s socket: %w", n, err)
 	}
+	transport.TuneUDP(pc.(*net.UDPConn))
 	return pc.(*net.UDPConn), nil
 }
 
@@ -123,7 +124,7 @@ func (l *link) sendStats() error {
 	d := l.r.cfg.Device()
 	m := &control.Stats{BytesUp: l.r.up.Load(), BytesDown: l.r.down.Load(), Battery: d.Battery,
 		SignalDBm: d.SignalDBm, NetType: d.NetType, CellularOK: d.CellularOK, WifiRSSI: d.WifiRSSI,
-		Dropped: l.r.dropped.Load()}
+		Dropped: l.r.dropped.Load(), SendErrorsUp: l.r.sendErrUp.n.Load(), SendErrorsDown: l.r.sendErrDown.n.Load()}
 	if u := l.up.Load(); u != nil {
 		if c, ok := u.conn.(transport.Counter); ok {
 			tc := c.TCPCounters()
@@ -200,7 +201,7 @@ func (l *link) fromHub() {
 			continue
 		}
 		if err := u.conn.Send(m.Payload); err != nil {
-			l.r.cfg.Log.Debug("to server", "err", err)
+			l.r.sendErrUp.add(l.r.cfg.Log, l.r.cfg.Now(), "send to server failed", u.uri, err)
 			continue
 		}
 		l.r.up.Add(uint64(len(m.Payload)))

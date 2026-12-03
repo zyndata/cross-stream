@@ -83,6 +83,22 @@ func TestScan(t *testing.T) {
 	}
 	write("proc/net/route", routeTable)
 	write("sys/class/net/wwan0/uevent", "INTERFACE=wwan0\nDEVTYPE=wwan\n")
+	// usb0 is interface 1.0 of a USB device with a serial; wwan0's device has none.
+	usbDev := "sys/devices/pci0000:00/0000:00:14.0/usb2/2-2"
+	write(usbDev+"/idVendor", "04e8\n")
+	write(usbDev+"/serial", "R5CX0000\n")
+	write(usbDev+"/2-2:1.0/.keep", "")
+	write("sys/devices/pci0000:00/0000:00:14.0/usb2/2-4/idVendor", "413c\n")
+	write("sys/devices/pci0000:00/0000:00:14.0/usb2/2-4/2-4:1.12/.keep", "")
+	link := func(name, target string) {
+		t.Helper()
+		if err := os.Symlink(filepath.Join(root, target), filepath.Join(root, "sys/class/net", name, "device")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("sys/class/net/usb0/uevent", "INTERFACE=usb0\n")
+	link("usb0", usbDev+"/2-2:1.0")
+	link("wwan0", "sys/devices/pci0000:00/0000:00:14.0/usb2/2-4/2-4:1.12")
 	mac, _ := net.ParseMAC("02:00:00:00:00:01")
 	ifs := []net.Interface{
 		{Name: "usb0", Flags: net.FlagUp, HardwareAddr: mac},
@@ -103,7 +119,7 @@ func TestScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].Name != "usb0" || got[0].Kind != KindUSB || got[0].Key() != "02:00:00:00:00:01" ||
+	if len(got) != 2 || got[0].Name != "usb0" || got[0].Kind != KindUSB || got[0].Key() != "usb:04e8:R5CX0000" ||
 		got[1].Name != "wwan0" || got[1].Kind != KindModem || got[1].Key() != "if:wwan0" ||
 		got[1].Addr != netip.MustParsePrefix("10.64.1.2/30") || got[0].Metric != 100 {
 		t.Fatalf("scan %+v", got)
@@ -130,6 +146,28 @@ func TestRegistry(t *testing.T) {
 	usb.Name = "enx020000000001"
 	if l, isNew, _ = r.Seen(usb, now); isNew || l.ID != "u1" || l.Iface != "enx020000000001" {
 		t.Fatalf("replug %+v", l)
+	}
+	// Android: a new random MAC every time tethering starts, same USB device.
+	phone := Iface{Name: "enx0a0000000001", MAC: "0a:00:00:00:00:01", Kind: KindUSB, Device: "04e8:R5CX0000"}
+	p1, isNew, err := r.Seen(phone, now)
+	if err != nil || !isNew || p1.Key != "usb:04e8:R5CX0000" {
+		t.Fatalf("phone %+v %v %v", p1, isNew, err)
+	}
+	phone.Name, phone.MAC = "enx0a0000000002", "0a:00:00:00:00:02"
+	if l, isNew, _ = r.Seen(phone, now); isNew || l.ID != p1.ID || l.Iface != "enx0a0000000002" {
+		t.Fatalf("phone replug %+v", l)
+	}
+	// A link saved under its MAC (before device keys) is re-keyed, not added.
+	usb.Device = "18d1:PIXEL01"
+	if l, isNew, _ = r.Seen(usb, now); isNew || l.ID != "u1" || l.Key != "usb:18d1:PIXEL01" {
+		t.Fatalf("re-key %+v", l)
+	}
+	usb.MAC = "02:00:00:00:00:09"
+	if l, isNew, _ = r.Seen(usb, now); isNew || l.ID != "u1" {
+		t.Fatalf("re-keyed replug %+v", l)
+	}
+	if err := r.Forget(p1.ID); err != nil {
+		t.Fatal(err)
 	}
 	on, name, prio := true, "Pixel", "secondary"
 	if _, err := r.Update(Params{Uplink: "u1", Enabled: &on, Name: &name, Priority: &prio,

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/zyndata/cross-stream/internal/control"
@@ -24,6 +25,12 @@ const (
 	WelcomeTimeout    = 10 * time.Second
 	RetryFirst        = time.Second
 	RetryMax          = 8 * time.Second
+	// ControlUserTimeout (TCP_USER_TIMEOUT on the control socket) ends the
+	// hub session when control data stays unacknowledged this long. The
+	// stats sent every second keep TCP keepalive from probing (no probes
+	// while data is in flight), so keepalive alone never notices a hub that
+	// went silent: 11 s = the keepalive's idle 5 s + 3 probes × 2 s.
+	ControlUserTimeout = 11 * time.Second
 )
 
 // ErrForgotten ends Run when the hub tells the relay to forget it; the caller
@@ -78,6 +85,7 @@ type Config struct {
 
 	proxyIdle     time.Duration // tests: TCP and UDP proxy idle timeout
 	allowLoopback bool          // tests: proxy destinations on 127.0.0.0/8
+	dnsPort       uint16        // tests: UDP port of DNS proxy flows (0 = 53)
 	endpointRetry time.Duration // tests: EndpointRetry
 	// tests: name lookup for server endpoints (default net.DefaultResolver)
 	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -95,6 +103,11 @@ type Stats struct {
 	Dropped    uint64 // packets dropped by filters or limits
 	ProxyPort  int    // proxy role listening port, 0 while off
 	ProxyFlows int    // open proxy flows (TCP + UDP)
+	// Packets the phone failed to send (the kernel or a full stream queue
+	// refused them) to the server over cellular / to the hub over Wi-Fi,
+	// since New. Not part of Dropped.
+	SendErrUp   uint64
+	SendErrDown uint64
 }
 
 // Relay is the relay core: control client, data forwarding, limits, stats.
@@ -105,6 +118,8 @@ type Relay struct {
 	paired atomic.Bool
 
 	up, down, dropped atomic.Uint64
+	sendErrUp         sendErrs // to the server
+	sendErrDown       sendErrs // to the hub
 
 	mu   sync.Mutex
 	sess *link // current hub session, nil while connecting
@@ -232,7 +247,8 @@ func (r *Relay) SetLimits(l control.Limits) error {
 // Stats returns a snapshot of counters and the connection state.
 func (r *Relay) Stats() Stats {
 	used, _ := r.meter.State()
-	st := Stats{BytesUp: r.up.Load(), BytesDown: r.down.Load(), PeriodUsed: used, Dropped: r.dropped.Load()}
+	st := Stats{BytesUp: r.up.Load(), BytesDown: r.down.Load(), PeriodUsed: used, Dropped: r.dropped.Load(),
+		SendErrUp: r.sendErrUp.n.Load(), SendErrDown: r.sendErrDown.n.Load()}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s := r.sess; s != nil {
@@ -249,12 +265,7 @@ func (r *Relay) Stats() Stats {
 
 // session runs one control connection and the data sockets that belong to it.
 func (r *Relay) session(ctx context.Context) error {
-	d := &net.Dialer{
-		Timeout:         WelcomeTimeout,
-		Control:         controlFunc(r.cfg.Binder, NetWiFi),
-		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: 2 * time.Second, Count: 3},
-	}
-	ctl, err := control.Dial(ctx, d, r.cfg.Hub.ControlAddr().String(), r.cfg.Key, r.hubKey)
+	ctl, err := control.Dial(ctx, r.controlDialer(), r.cfg.Hub.ControlAddr().String(), r.cfg.Key, r.hubKey)
 	if err != nil {
 		return err
 	}
@@ -286,6 +297,23 @@ func (r *Relay) session(ctx context.Context) error {
 	}()
 	r.cfg.Log.Info("relay connected", "hub", r.cfg.Hub.Hub, "relay_id", w.RelayID, "path", w.PathID, "server", w.ServerEP)
 	return l.run(ctx)
+}
+
+// controlDialer dials the hub's control channel over Wi-Fi. A dead hub is
+// noticed by TCP keepalive while the connection is idle and by
+// ControlUserTimeout while stats wait for an ACK.
+func (r *Relay) controlDialer() *net.Dialer {
+	bind := controlFunc(r.cfg.Binder, NetWiFi)
+	return &net.Dialer{
+		Timeout: WelcomeTimeout,
+		Control: func(network, address string, c syscall.RawConn) error {
+			if err := bind(network, address, c); err != nil {
+				return err
+			}
+			return c.Control(func(fd uintptr) { userTimeout(fd, ControlUserTimeout) })
+		},
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: 2 * time.Second, Count: 3},
+	}
 }
 
 // hello sends hello and waits for welcome or reject.

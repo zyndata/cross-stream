@@ -66,8 +66,43 @@ func (s *Stack) handleTCP(r *tcp.ForwarderRequest) {
 	if !s.setAbort(f, func() { ep.Abort(); _ = remote.Close() }) {
 		return
 	}
-	defer s.remove(f)
-	splice(local, remote)
+	splice(local, remote, ep.Abort)
+	s.awaitClose(&wq, ep)
+	s.remove(f)
+}
+
+// awaitClose waits until ep finished its close handshake (CLOSED, TIME_WAIT
+// or an error), so the client's last packets (the ACK of the netstack's
+// FIN) still reach the netstack instead of the tunnel. A client that did
+// not answer within CloseWait gets an RST.
+func (s *Stack) awaitClose(wq *waiter.Queue, ep tcpip.Endpoint) {
+	we, ch := waiter.NewChannelEntry(waiter.EventHUp)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+	deadline := time.NewTimer(s.closeWait)
+	defer deadline.Stop()
+	recheck := time.NewTicker(time.Second) // in case a state change is not notified
+	defer recheck.Stop()
+	for !closeDone(ep) {
+		select {
+		case <-ch:
+		case <-recheck.C:
+		case <-deadline.C:
+			ep.Abort()
+			return
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
+// closeDone reports whether ep needs no more packets from the client.
+func closeDone(ep tcpip.Endpoint) bool {
+	switch tcp.EndpointState(ep.State()) {
+	case tcp.StateClose, tcp.StateError, tcp.StateTimeWait:
+		return true
+	}
+	return false
 }
 
 // DialProxy opens a proxy connection to a relay for dst and checks the
@@ -111,7 +146,9 @@ type halfCloser interface {
 
 // splice copies both ways; EOF on one side half-closes the other. It returns
 // when both directions ended or one failed, with both connections closed.
-func splice(a, b net.Conn) {
+// A failure first runs abortA (nil: none), so an error on b (a reset PEP
+// stream, a dead relay connection) reaches a's client as an RST, not a FIN.
+func splice(a, b net.Conn, abortA func()) {
 	errc := make(chan error, 2)
 	cp := func(dst, src net.Conn) {
 		_, err := io.Copy(dst, src)
@@ -126,8 +163,13 @@ func splice(a, b net.Conn) {
 	}
 	go cp(a, b)
 	go cp(b, a)
+	failed := false
 	for range 2 {
-		if err := <-errc; err != nil {
+		if err := <-errc; err != nil && !failed {
+			failed = true
+			if abortA != nil {
+				abortA()
+			}
 			_ = a.Close()
 			_ = b.Close()
 		}

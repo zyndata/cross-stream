@@ -15,7 +15,7 @@ import (
 // src port = flow id, seq / ack as usual, IPv4 source address = SACKed seq.
 
 const (
-	tcpPayload = 1180 - 40 // fits the 1232-byte path MTU (tunnel MTU 1195 in the field)
+	tcpPayload = 1180 - 40 // fits MinPathMTU (1224 outer bytes, tunnel MTU 1187)
 	tcpMaxWnd  = 3000      // packets (~3.5 MB, Linux autotuning range)
 	tcpMinRTO  = 200 * time.Millisecond
 )

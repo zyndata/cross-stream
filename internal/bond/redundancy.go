@@ -168,7 +168,7 @@ func (e *Engine) pickTwin(now time.Time, primary *path, size int, critical bool)
 	var best *path
 	var bestETA float64
 	for _, p := range e.order {
-		if p == primary || p.state != Alive || (p.mtu > 0 && size > p.mtu) {
+		if p == primary || p.state != Alive || size > p.maxDatagram() {
 			continue
 		}
 		if cls, ok := p.dataClass(); !ok || cls == Backup {

@@ -20,6 +20,8 @@ type counters struct {
 	replayed     atomic.Uint64 // INITs with a stale timestamp
 	versionDeny  atomic.Uint64 // INITs refused by min_hub_version
 	streamDenied atomic.Uint64 // TCP/WSS connections over the per-IP cap
+	pmtuICMP     atomic.Uint64 // "fragmentation needed" sent for downlink packets
+	fragmented   atomic.Uint64 // downlink packets sent to a hub in fragments
 }
 
 // checkMetricsListen accepts host:port where host is a loopback or private
@@ -75,6 +77,8 @@ func (s *Server) writeMetrics(ctx context.Context, w io.Writer) {
 		{"xs_handshakes_replayed_total", "Handshakes dropped as replays (stale timestamp).", c.replayed.Load()},
 		{"xs_handshakes_version_refused_total", "Handshakes refused by min_hub_version.", c.versionDeny.Load()},
 		{"xs_stream_conns_refused_total", "TCP/WSS connections refused by the per-IP cap.", c.streamDenied.Load()},
+		{"xs_downlink_frag_needed_total", "ICMP fragmentation needed sent for downlink packets above a hub's tunnel MTU.", c.pmtuICMP.Load()},
+		{"xs_downlink_fragmented_total", "Downlink packets above a hub's tunnel MTU sent to the hub in fragments.", c.fragmented.Load()},
 	} {
 		metric(m.name, "counter", m.help)
 		fmt.Fprintf(&b, "%s %d\n", m.name, m.v)
@@ -89,6 +93,14 @@ func (s *Server) writeMetrics(ctx context.Context, w io.Writer) {
 	metric("xs_hub_tx_bytes_total", "counter", "Bytes sent to the hub.")
 	for _, ss := range sessions {
 		fmt.Fprintf(&b, "xs_hub_tx_bytes_total{hub=%q} %d\n", ss.Hub, ss.TxBytes)
+	}
+	metric("xs_hub_rx_too_old_total", "counter", "Packets from the hub refused as older than the replay window.")
+	for _, ss := range sessions {
+		fmt.Fprintf(&b, "xs_hub_rx_too_old_total{hub=%q} %d\n", ss.Hub, ss.RxTooOld)
+	}
+	metric("xs_hub_rx_rejected_total", "counter", "Packets from the hub refused for failed authentication or a repeated counter.")
+	for _, ss := range sessions {
+		fmt.Fprintf(&b, "xs_hub_rx_rejected_total{hub=%q} %d\n", ss.Hub, ss.RxRejected)
 	}
 	metric("xs_hub_paths", "gauge", "Paths of the hub session.")
 	for _, ss := range sessions {

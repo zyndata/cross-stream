@@ -211,7 +211,8 @@ channel and why are shown), server enrollment (paste code), revoke relay, log ex
   `min(300 ms, 2 × (max_srtt − min_srtt) + 20 ms)`; then skip the gap
   (inner TCP recovers).
 - **ACK**: receiver sends ACK frames (largest seq + 64-bit bitmap) every 20 ms or
-  32 packets, piggybacked when possible, over the lowest-RTT path.
+  32 packets, piggybacked when possible, over the lowest-RTT path, with a copy on the
+  best other ALIVE normal path (decisions.md, fix 2026-12-03).
 - **Fast retransmit**: sender infers loss from ACK gaps (a seq is lost when ≥ 3 later seqs
   sent on the same path are acked, or it is older than `srtt + 4×rttvar`); re-sends it
   on the lowest-ETA alive path if still inside the receiver's hold window, at most 2
@@ -222,11 +223,26 @@ channel and why are shown), server enrollment (paste code), revoke relay, log ex
   DEAD after 3 missed PONGs (~600 ms) or 1 s without any packet. Sender keeps unacked
   packets per path for 1 s; on DEAD, re-sends that path's unacked packets over alive
   paths. Receiver dedups by sequence (replay window).
-- **Path recovery**: DEAD path probed every 1 s; ALIVE after 3 consecutive PONGs.
+- **Path recovery**: a new, re-added or just-died DEAD path is probed every 200 ms for 10 s
+  (a flapping one every 1 s), a long-dead one every 1 s; ALIVE after 3 consecutive PONGs
+  (6, then 12 for a path that died within 30 s of coming back).
 - **Path identity**: the server reports each path's observed public address (PATH_INFO).
   Paths sharing one public IP use the same uplink (no gain) → status/GUI warning.
-- **Path MTU**: on ALIVE, probe with padded PINGs (1452/1400/1340/1280 outer bytes, DF).
-  Tunnel MTU and MSS clamp follow the smallest path MTU (floor 1280 − overhead).
+- **Path MTU**: on ALIVE, probe with padded PINGs (1452/1400/1340/1280 outer bytes, DF;
+  3 rounds 3 s apart, later rounds only the sizes above what got through). The floor is
+  1224 outer bytes: the UDP payload of IPv4 through Android's 464XLAT (IPv4 MTU
+  1280 − 28 = 1252). While no probe of a round got through a PONG timeout later, one
+  1224 probe follows; a path where nothing got through gets the floor after the last
+  round. Until a probe answers, a path carries only datagrams of the floor size and counts
+  as the floor in the tunnel MTU. Tunnel MTU and MSS clamp follow the smallest live path
+  MTU (floor 1224 − overhead = 1187). A path's MTU is forgotten and probed again when its
+  transport or network may have changed (probes over TCP/WSS always pass): on the hub when
+  a relay or local link reconnects and 1 s after a relay is sent to another endpoint; on
+  the server when a path's datagrams come over UDP from a new address. A downlink packet
+  read from xss0 that no live path of the hub can carry (all probed, all smaller) is
+  fragmented without DF; with DF it is dropped and its source gets an ICMP "fragmentation
+  needed" with the largest path's IP MTU (from the hub's address, rate limited per source,
+  never for ICMP).
 
 ## Modes (xs-hubd state machine)
 ```
@@ -335,6 +351,10 @@ OFFLINE ──(≥1 path alive)───► CONNECTING ──(handshake ok)─�
 ### Desktop notifications (phase 11)
 - xs-hubd emits typed events on `events.subscribe`: relay joined/left (+ reason),
   cap 80 % / 100 %, relay battery < 25 %, mode change, weak Wi-Fi, speed test done.
+  A local link joins when its path first comes ALIVE on a connection and leaves (and
+  counts as a failover in the usage history) only after it joined: one that connects but
+  carries nothing sends neither. In DIRECT mode no path is ALIVE, so local links send
+  none there (the mode notification covers it).
 - GUI shows them as OS notifications (`github.com/gen2brain/beeep`), each type toggleable
   in Settings; at most 1 notification per type per relay per 5 min.
 
@@ -346,7 +366,7 @@ OFFLINE ──(≥1 path alive)───► CONNECTING ──(handshake ok)─�
 - Detection (`internal/hub/uplink`): netlink link/route events (debounced 1 s) plus a 10 s
   scan; an interface qualifies when it is up, has an IPv4 address and a default route of its
   own. New interfaces show up in the GUI as "local links", disabled until the owner enables
-  them once (remembered by MAC address in `uplinks.json`; path ids 200–254). Type from name,
+  them once (remembered in `uplinks.json` by MAC, a USB tether by its USB device since Android picks a new MAC each time; path ids 200–254). Type from name,
   driver and DEVTYPE: USB tether, Bluetooth PAN (backup by default), modem, Ethernet, Wi-Fi.
 - Per link, as in the relay app: on/off, name, priority, directions, rate limit, data cap per
   session/day/month (reset day) with stop or 256 kb/s throttle, counter reset — the cap is
@@ -390,12 +410,16 @@ OFFLINE ──(≥1 path alive)───► CONNECTING ──(handshake ok)─�
   `Intercept` hook; PEP flows do not count as DIRECT flows). Each flow = a stream:
   STREAM_OPEN → server dials the origin (`TCP_CONGESTION=bbr`; the origin sees the
   server address, like masqueraded packet-mode traffic); STREAM_DATA carries bytes with offsets; STREAM_WINDOW is per-stream flow
-  control (default 4 MB window, session memory cap 256 MB); STREAM_CLOSE / STREAM_RESET.
+  control (window 256 KB, growing to twice the bytes read up to 4 MB; session memory cap 256 MB); STREAM_CLOSE / STREAM_RESET.
 - Reliability: stream frames are a "reliable" class in the bond — retransmitted until
   acked (never skipped by the reorder buffer); reordering is per stream by offset, so one
   lost packet does not block other streams. They share the IP seq space (protocol.md)
   and their own send queue takes turns with the IP queue; a 256 KB backlog limit makes
-  the PEP pump wait instead of queueing whole windows.
+  the PEP pump wait instead of queueing whole windows. Payloads of control frames only
+  (OPEN, OPEN_RESULT, WINDOW; at most `SmallPacket` bytes) skip that queue: a priority
+  lane, sent with a copy on a second path like a TCP SYN. CLOSE and RESET stay behind
+  their stream's data. Payloads cut before an MTU drop
+  that no path can carry any more are re-chunked by the bond (STREAM_DATA split by offset).
 - Server announces PEP support in the handshake RESP (`"pep":true`); otherwise the hub
   keeps packet mode. Existing flows stay in their mode when PEP is toggled.
 - Default: off until the phase 13 measurement shows a clear gain, then on.

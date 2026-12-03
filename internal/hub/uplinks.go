@@ -56,6 +56,9 @@ type UplinkStatus struct {
 	// Captive is the last captive portal probe (phase 19); State is
 	// "captive" while it found a login page.
 	Captive *CaptiveStatus `json:"captive,omitempty"`
+	// SameNetServer: the link reaches the internet from the server's own
+	// public IP (no hairpin NAT there: the path cannot connect; hairpin.go).
+	SameNetServer bool `json:"same_net_server,omitempty"`
 	// TCPConns is the live number of TCP connections of a tcp:// path.
 	TCPConns int `json:"tcp_conns,omitempty"`
 }
@@ -63,15 +66,18 @@ type UplinkStatus struct {
 // uplinkState is the manager's state (guarded by Daemon.upMu).
 type uplinkState struct {
 	present map[string]uplink.Iface // link id → interface
+	addrs   map[string]netip.Addr   // link id → interface address its running path dialled from
 	meters  map[string]*datacap.Meter
 	rpOld   map[string]int // interface → rp_filter before the hub changed it
 	modems  map[string]uplink.Modem
 	ttl     []string
 	scanErr string
-	scanned bool                        // a scan has run: later appearances are logged as "back"
-	lastMM  time.Time                   // uplinkScan only (one goroutine): read without upMu
-	captive map[string]*captiveInfo     // link id → last captive portal probe
-	routes  map[netip.Addr]*portalRoute // portal hosts routed through a link
+	scanned bool                    // a scan has run: later appearances are logged as "back"
+	lastMM  time.Time               // uplinkScan only (one goroutine): read without upMu
+	captive map[string]*captiveInfo // link id → last captive portal probe
+	// serverNet: link id → is its running path on the server's network
+	serverNet map[string]*serverNetInfo
+	routes    map[netip.Addr]*portalRoute // portal hosts routed through a link
 }
 
 // openUplinks loads the registry of local links.
@@ -81,9 +87,10 @@ func (d *Daemon) openUplinks() error {
 		return err
 	}
 	d.upReg = r
-	d.up = uplinkState{present: map[string]uplink.Iface{}, meters: map[string]*datacap.Meter{},
+	d.up = uplinkState{present: map[string]uplink.Iface{}, addrs: map[string]netip.Addr{}, meters: map[string]*datacap.Meter{},
 		rpOld: map[string]int{}, modems: map[string]uplink.Modem{}, captive: map[string]*captiveInfo{},
-		routes: map[netip.Addr]*portalRoute{}}
+		serverNet: map[string]*serverNetInfo{},
+		routes:    map[netip.Addr]*portalRoute{}}
 	d.locals = make(map[string]*localPath)
 	return nil
 }
@@ -210,10 +217,20 @@ func (d *Daemon) linkStateLocked(l uplink.Link) string {
 }
 
 // reconcileLocked starts the local paths that should run and stops the
-// others (with upMu held).
+// others (with upMu held). The TTL rule covers a link before its path and
+// captive probe send their first packet, and a leaving link until its path
+// stopped.
 func (d *Daemon) reconcileLocked() {
 	links := d.upReg.List()
 	var ttl []string
+	for _, l := range links {
+		if l.TTL && d.linkStateLocked(l) == UplinkUp {
+			ttl = append(ttl, d.up.present[l.ID].Name)
+		}
+	}
+	both := slices.Concat(d.up.ttl, ttl) // unchanged in the usual case: no nft run
+	slices.Sort(both)
+	d.applyTTLLocked(slices.Compact(both))
 	for _, l := range links {
 		want := d.linkStateLocked(l) == UplinkUp
 		i := d.up.present[l.ID]
@@ -229,12 +246,17 @@ func (d *Daemon) reconcileLocked() {
 		if want && lp == nil {
 			d.startLocalLocked(l, i)
 		} else if lp != nil {
+			if a := i.Addr.Addr(); a != d.up.addrs[l.ID] {
+				// Same interface, new address (a fast bearer or DHCP change):
+				// a connected socket keeps the old source address, so redial.
+				d.log.Info("local uplink address changed, redialling", "uplink", l.ID, "iface", i.Name,
+					"from", d.up.addrs[l.ID], "to", a)
+				d.up.addrs[l.ID] = a
+				lp.redial()
+			}
 			if c := d.client.Load(); c != nil && lp.up.Load() {
 				c.SetPathConfig(l.PathID, uplinkConfig(l))
 			}
-		}
-		if want && l.TTL {
-			ttl = append(ttl, i.Name)
 		}
 	}
 	var forgotten []*localPath
@@ -277,6 +299,7 @@ func (d *Daemon) startLocalLocked(l uplink.Link, i uplink.Iface) {
 	}
 	d.locals[l.ID] = lp
 	d.mu.Unlock()
+	d.up.addrs[l.ID] = i.Addr.Addr()
 	if d.cfg.NetSetup && netcfg.RPFilter {
 		if old, err := netcfg.DefaultProcSys.SetRPFilter(i.Name, 2); err != nil {
 			d.log.Warn("local uplink rp_filter", "iface", i.Name, "err", err)
@@ -295,6 +318,7 @@ func (d *Daemon) stopLocalLocked(lp *localPath) {
 	d.mu.Lock()
 	if d.locals[lp.id] == lp {
 		delete(d.locals, lp.id)
+		delete(d.up.addrs, lp.id) // upMu held
 	}
 	d.mu.Unlock()
 	lp.cancel()
@@ -320,42 +344,6 @@ func (d *Daemon) applyTTLLocked(ttl []string) {
 	}
 }
 
-// localUp adds a connected local path to the session.
-func (d *Daemon) localUp(lp *localPath) {
-	lp.up.Store(true)
-	l, ok := d.upReg.Get(lp.id)
-	if c := d.client.Load(); c != nil && ok {
-		c.AddPath(lp.pid, lp.addr, lp, uplinkConfig(l))
-	}
-	d.emit(Event{Type: EvRelayJoined, Relay: lp.id, Name: l.Name})
-}
-
-// localDown takes a local path out of the session: removed (PATH_GONE)
-// when stopped, DEAD and probed when only its connection failed.
-func (d *Daemon) localDown(lp *localPath, stopped bool) {
-	if !lp.up.Swap(false) {
-		return
-	}
-	reason := "connection lost"
-	if c := d.client.Load(); c != nil {
-		if stopped {
-			c.RemovePath(lp.pid)
-			reason = "stopped"
-			if w := lp.stopWhy.Load(); w != nil {
-				reason = *w
-			}
-		} else {
-			c.PathLost(lp.pid)
-		}
-	}
-	d.noteFailover(time.Now())
-	if ds := d.directStack(); ds != nil && stopped {
-		ds.ResetRelay(lp.id)
-	}
-	l, _ := d.upReg.Get(lp.id)
-	d.emit(Event{Type: EvRelayLeft, Relay: lp.id, Name: l.Name, Reason: reason})
-}
-
 // countLocal adds a local path's new bytes to the usage history (upMu held).
 func (d *Daemon) countLocal(lp *localPath, now time.Time) {
 	tx, rx := lp.tx.Load(), lp.rx.Load()
@@ -373,6 +361,7 @@ func (d *Daemon) uplinkTick(now time.Time) {
 	d.mu.Lock()
 	running := d.localPaths()
 	d.mu.Unlock()
+	gens := connGens(running)
 	alive := d.localAlive(running) // outside the locks: Report takes its own
 	d.upMu.Lock()
 	defer d.upMu.Unlock()
@@ -380,6 +369,8 @@ func (d *Daemon) uplinkTick(now time.Time) {
 	lps := d.localPaths()
 	d.mu.Unlock()
 	d.captiveTickLocked(lps, alive, now)
+	d.serverNetTickLocked(lps, alive, now)
+	d.announceLocal(lps, gens, alive)
 	capped := false
 	for _, lp := range lps {
 		d.countLocal(lp, now)
@@ -492,13 +483,15 @@ func (d *Daemon) uplinkStatus(rep PathReport, perRelay map[string]int) []UplinkS
 			}
 		}
 		d.mu.Lock()
-		if lp := d.locals[l.ID]; lp != nil {
+		lp := d.locals[l.ID]
+		if lp != nil {
 			us.Since, us.Endpoint = lp.since, lp.ep
 			us.TCPConns = lp.liveConns()
 			if !lp.up.Load() {
 				us.State = UplinkConnecting
 			}
 		}
+		us.SameNetServer = d.sameNetLocked(l.ID, lp)
 		d.mu.Unlock()
 		us.Transport = transportOf(us.Endpoint)
 		us.Captive = d.captiveStatusLocked(l.ID)

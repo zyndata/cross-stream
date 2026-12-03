@@ -27,6 +27,7 @@ const (
 var (
 	ErrNoKeys = errors.New("session: no confirmed keys")
 	ErrAuth   = errors.New("session: packet failed authentication or replay check")
+	ErrTooOld = fmt.Errorf("%w: counter below the replay window", ErrAuth)
 	ErrNoPath = errors.New("session: no path")
 	ErrPaths  = errors.New("session: too many paths")
 )
@@ -46,6 +47,8 @@ type Path struct {
 	Stream   bool // Conn is a reliable stream (TCP/WSS)
 
 	streams []streamConn // stream path: its live connections (streams.go)
+	rxGen   uint64       // keys (keyset.gen) of rxTop, 0 = none (roaming.go)
+	rxTop   uint64       // highest counter received on this path with rxGen
 }
 
 // streamer is implemented by senders over a reliable stream transport.
@@ -64,6 +67,7 @@ type keyset struct {
 	created time.Time
 	expires time.Time // only for the previous keyset
 	sent    atomic.Uint64
+	gen     uint64 // install order, from 1: tells a path's counters of these keys apart
 }
 
 func newKeyset(k crypto.Keys, now time.Time) *keyset {
@@ -102,10 +106,13 @@ type Session struct {
 	paths map[uint8]*Path
 	cfgs  map[uint8]bond.PathConfig // policy for paths, also before they exist
 	last  time.Time                 // last authenticated packet
+	gens  uint64                    // keysets installed (keyset.gen)
 
-	rxBytes atomic.Uint64
-	txBytes atomic.Uint64
-	rr      atomic.Uint32 // round-robin over a stream path's connections (streams.go)
+	rxBytes  atomic.Uint64
+	txBytes  atomic.Uint64
+	tooOld   atomic.Uint64 // packets below the replay window (Stats.TooOld)
+	rejected atomic.Uint64 // other packets Open refused before authentication succeeded
+	rr       atomic.Uint32 // round-robin over a stream path's connections (streams.go)
 }
 
 // New returns a session without keys or paths. Call Start to run its timers.
@@ -163,6 +170,8 @@ func (s *Session) InstallKeys(k crypto.Keys, confirmed bool) {
 	ks := newKeyset(k, s.now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gens++
+	ks.gen = s.gens
 	if confirmed {
 		s.rotate(ks)
 		return
@@ -221,33 +230,10 @@ func (s *Session) SetPathConfig(id uint8, cfg bond.PathConfig) {
 	s.bond.SetPathConfig(id, cfg)
 }
 
-// setPathLocked records a path; it returns true for a new path or a changed
-// address. A stream path spread over several TCP connections (phase 20)
-// moves between their source ports all the time: a new port from the same
-// IP on a stream path follows the connection but is not a change.
-func (s *Session) setPathLocked(id uint8, addr netip.AddrPort, conn Sender) bool {
-	now := s.now()
-	p, ok := s.paths[id]
-	if !ok {
-		p = &Path{ID: id, Addr: addr, Conn: conn, LastRecv: now, Stream: isStream(conn)}
-		p.seeStreamLocked(conn, addr, now)
-		s.paths[id] = p
-		return true
-	}
-	sameStreamIP := p.Stream && isStream(conn) && p.Addr.Addr() == addr.Addr()
-	changed := p.Addr != addr && !sameStreamIP
-	p.Addr, p.Conn, p.LastRecv = addr, conn, now
-	if changed {
-		p.Stream = isStream(conn)
-		p.streams = nil
-	}
-	p.seeStreamLocked(conn, addr, now)
-	return changed
-}
-
 // Open authenticates and decrypts a DATA packet (header already parsed,
 // payload = ciphertext) and records the path it came from (source-address
-// roaming: the path follows the newest valid source). The bonding engine
+// roaming: the path follows the source of its newest valid packet,
+// roaming.go). The bonding engine
 // consumes IP, ACK, PING and PONG frames (IP packets go to Options.Deliver);
 // Open returns the other frames.
 func (s *Session) Open(h wire.Header, packet []byte, from netip.AddrPort, conn Sender) ([]wire.Frame, error) {
@@ -264,6 +250,9 @@ func (s *Session) Open(h wire.Header, packet []byte, from netip.AddrPort, conn S
 	if isNew || changed {
 		s.bond.SetStream(h.PathID, isStream(conn))
 	}
+	if changed && !isNew && !isStream(conn) { // a new network, or off TCP/WSS (where every probe passes)
+		s.bond.ReprobeMTU(h.PathID, 0)
+	}
 	if changed && s.opts.OnPathAddr != nil {
 		s.opts.OnPathAddr(h.PathID, from)
 	}
@@ -272,6 +261,7 @@ func (s *Session) Open(h wire.Header, packet []byte, from netip.AddrPort, conn S
 
 func (s *Session) open(h wire.Header, packet []byte, from netip.AddrPort, conn Sender) (frames []wire.Frame, isNew, changed bool, err error) {
 	if len(packet) < wire.HeaderLen {
+		s.rejected.Add(1)
 		return nil, false, false, ErrAuth
 	}
 	hdr, ct := packet[:wire.HeaderLen], packet[wire.HeaderLen:]
@@ -283,23 +273,33 @@ func (s *Session) open(h wire.Header, packet []byte, from netip.AddrPort, conn S
 	}
 	var plain []byte
 	var used *keyset
-	newest := false
+	var refused *keyset // first keyset whose replay window refused the counter
 	for _, ks := range [...]*keyset{s.cur, s.next, s.prev} {
-		if ks == nil || !ks.replay.Check(h.Counter) {
+		if ks == nil {
+			continue
+		}
+		if !ks.replay.Check(h.Counter) {
+			if refused == nil {
+				refused = ks
+			}
 			continue
 		}
 		out, err := ks.recv.Open(nil, hdr, ct, h.Counter)
 		if err != nil {
 			continue
 		}
-		// Only the newest packet of the current keys moves a known path: a
-		// reordered or delayed one must not point it back at an old address.
-		newest = ks != s.prev && ks.replay.Newer(h.Counter)
 		ks.replay.Update(h.Counter)
 		plain, used = out, ks
 		break
 	}
 	if used == nil {
+		// The first refusal tells: a repeat of a new-keys counter is a
+		// duplicate even when it is far behind the previous keys' window.
+		if refused != nil && refused.replay.TooOld(h.Counter) {
+			s.tooOld.Add(1)
+			return nil, false, false, ErrTooOld
+		}
+		s.rejected.Add(1)
 		return nil, false, false, ErrAuth
 	}
 	if used == s.next {
@@ -316,11 +316,17 @@ func (s *Session) open(h wire.Header, packet []byte, from netip.AddrPort, conn S
 	if err != nil {
 		return nil, false, false, fmt.Errorf("session open: %w", err)
 	}
-	if p := s.paths[h.PathID]; known && !newest {
+	// Only the path's newest packet of the current keys moves a known path:
+	// a reordered or delayed one must not point it back at an old address.
+	cur := used != s.prev
+	if p := s.paths[h.PathID]; !known || cur && p.newerLocked(used.gen, h.Counter) {
+		changed = s.setPathLocked(h.PathID, from, conn)
+	} else {
 		p.LastRecv = now
 		p.seeStreamLocked(conn, from, now)
-	} else {
-		changed = s.setPathLocked(h.PathID, from, conn)
+	}
+	if cur {
+		s.paths[h.PathID].noteCounterLocked(used.gen, h.Counter)
 	}
 	s.last = now
 	s.rxBytes.Add(uint64(len(packet)))
@@ -394,29 +400,4 @@ func (s *Session) NeedsRekey() bool {
 		return false
 	}
 	return s.now().Sub(s.cur.created) >= RekeyAfterTime || s.cur.sent.Load() >= RekeyAfterPackets
-}
-
-// Stats is a snapshot of session counters.
-type Stats struct {
-	ID       uint32
-	RxBytes  uint64
-	TxBytes  uint64
-	LastRecv time.Time
-	Paths    []Path
-	Bond     bond.Stats
-}
-
-// Stats returns a snapshot of the session counters, paths (sorted by id) and
-// bonding engine.
-func (s *Session) Stats() Stats {
-	s.mu.Lock()
-	st := Stats{ID: s.id, RxBytes: s.rxBytes.Load(), TxBytes: s.txBytes.Load(), LastRecv: s.last}
-	for id := 0; id < 256; id++ {
-		if p, ok := s.paths[uint8(id)]; ok {
-			st.Paths = append(st.Paths, *p)
-		}
-	}
-	s.mu.Unlock()
-	st.Bond = s.bond.Stats()
-	return st
 }

@@ -76,7 +76,9 @@ func (s *Stack) localUDP(f *flow, conn *gonet.UDPConn) bool {
 			f.last.Store(s.cfg.Now().UnixNano())
 			if _, err := conn.Write(buf[:n]); err != nil {
 				s.cfg.Log.Debug("direct udp: reply", "uplink", f.relay.ID, "err", err)
+				continue
 			}
+			s.dnsAnswered(f, buf[:n])
 		}
 	}()
 	go s.flowLoop(f, conn, 0, func(b []byte) error {
@@ -121,6 +123,11 @@ func (s *Stack) flowLoop(f *flow, conn *gonet.UDPConn, head int, send func([]byt
 			return
 		}
 		f.last.Store(s.cfg.Now().UnixNano())
+		if f.dns != nil { // before the send: the answer may come at once
+			s.mu.Lock()
+			f.dns.Query(buf[head : head+n])
+			s.mu.Unlock()
+		}
 		if err := send(buf[:head+n]); err != nil {
 			s.cfg.Log.Debug("direct udp: send", "relay", f.relay.ID, "err", err)
 		}
@@ -143,5 +150,26 @@ func (s *Stack) HandleUDP(relayID string, flowID uint32, payload []byte) {
 	f.last.Store(s.cfg.Now().UnixNano())
 	if _, err := w.Write(payload); err != nil {
 		s.cfg.Log.Debug("direct udp: reply", "flow", flowID, "err", err)
+		return
+	}
+	s.dnsAnswered(f, payload)
+}
+
+// dnsAnswered records a reply of a DNS flow and ends the flow when it
+// answered the last open query: resolvers use a new flow per query, and
+// keeping each for UDPIdle filled the relay's flow table.
+func (s *Stack) dnsAnswered(f *flow, reply []byte) {
+	if f.dns == nil {
+		return
+	}
+	var abort func()
+	s.mu.Lock()
+	if f.dns.Answer(reply) && s.flows[f.key] == f {
+		s.forgetLocked(f)
+		abort = f.abort
+	}
+	s.mu.Unlock()
+	if abort != nil {
+		abort() // ends flowLoop
 	}
 }

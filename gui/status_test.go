@@ -131,7 +131,7 @@ func TestUplinkMatchesHub(t *testing.T) {
 			Path:   pairing.PathSettings{Priority: "secondary", RateKbps: 900, Up: "off"},
 			Limits: control.Limits{CapMB: 50, CapPeriod: "day", ResetDay: 3, OverCap: "throttle", ThrottleKbps: 256}},
 		State: hub.UplinkUp, Present: true, Addr: "10.64.0.2/30", Transport: "udp", UsedNow: 2_500_000,
-		SameIPAs: "S23", DirectFlows: 2,
+		SameIPAs: "S23", DirectFlows: 2, SameNetServer: true,
 		Bond:  &bond.PathStats{State: "ALIVE", SRTT: 40 * time.Millisecond, TxRate: bytesPerMbit, RxRate: 2 * bytesPerMbit},
 		Modem: &uplink.Modem{Tech: "lte", Operator: "Orange", Quality: 40, RSRP: -115},
 	}}}
@@ -150,7 +150,7 @@ func TestUplinkMatchesHub(t *testing.T) {
 		uv.Priority != "secondary" || uv.RateKbps != 900 || uv.Up != "off" || uv.Down != "on" || uv.Limits != want ||
 		uv.UsedMB != 2.5 || uv.UpMbps != 1 || uv.DownMbps != 2 || uv.RTTms != 40 || uv.Tech != "LTE" ||
 		uv.Operator != "Orange" || uv.SignalDBm != -115 || uv.Quality != 40 || !uv.WeakCell || uv.SameIPAs != "S23" ||
-		uv.DirectFlows != 2 || uv.Transport != "udp" || uv.PathState != "ALIVE" {
+		!uv.SameNetServer || uv.DirectFlows != 2 || uv.Transport != "udp" || uv.PathState != "ALIVE" {
 		t.Fatalf("row %+v", uv)
 	}
 	p, _ := json.Marshal(UplinkParams{Uplink: "u1", Limits: &want, ResetUsage: true})

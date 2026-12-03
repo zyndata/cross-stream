@@ -168,7 +168,7 @@ func (l *link) fromServer(u *upstream) {
 			continue
 		}
 		if _, err := l.wifi.WriteToUDPAddrPort(buf[:wire.RelayPathHeaderLen+n], l.hub); err != nil {
-			l.r.cfg.Log.Debug("to hub", "err", err)
+			l.r.sendErrDown.add(l.r.cfg.Log, l.r.cfg.Now(), "send to hub failed", l.hub.String(), err)
 			continue
 		}
 		l.r.down.Add(uint64(n))

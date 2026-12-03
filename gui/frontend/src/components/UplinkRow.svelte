@@ -141,7 +141,12 @@
     </div>
   </td>
   <td class="state">
-    {#if u.state === 'up'}
+    {#if u.same_net_server && (u.state === 'up' || u.state === 'connecting')}
+      <span class="dot bad"></span>{t('uplink.sameNetServer')}
+      <div class="chip warn" title={t('uplink.sameNetServerHint')}>
+        {u.kind === 'usb' ? t('uplink.sameIpUsb') : t('uplink.sameNetServerFix')}
+      </div>
+    {:else if u.state === 'up'}
       <span class="dot ok"></span>{pathStates.includes(u.path_state) ? t('uplink.path.' + u.path_state) : t('uplink.connected')}
       {#if u.transport && u.transport !== 'udp'}<span class="chip warn">{u.transport.toUpperCase()}</span>{/if}
       {#if u.direct_flows}<span class="muted small"> · {t('relay.directFlows', { n: u.direct_flows })}</span>{/if}

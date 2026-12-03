@@ -649,7 +649,8 @@ sc_fallback() {
 }
 
 # sc_udpblock: carrier2 drops all UDP to the server; relay2 falls back to
-# TCP or WSS (udp:51900 -> udp:443 -> tcp -> wss) and the download stays bonded.
+# TCP or WSS (udp:51900 -> udp:443 -> tcp -> wss), tries UDP again and goes
+# back, and the download stays bonded.
 sc_udpblock() {
 	x carrier2 sh -c 'printf "%s
 " "table ip block {" "chain forward {" 		"type filter hook forward priority 0; policy accept;" 		"ip daddr 172.30.0.2 meta l4proto udp drop" "}" "}" | nft -f -' || fail "udpblock: nft rule on carrier2"
@@ -660,12 +661,22 @@ sc_udpblock() {
 	}
 	wait_for 60 stream_alive || fail "udpblock: relay2 not alive over tcp/wss (transport $(hubq '.relays[] | select(.name=="relay2") | .transport'), state $(pv 2 state))"
 	took=$(($(date +%s) - t0))
+	# relay2 tries UDP again 30 s after it works on tcp/wss, 60 s after that
+	# try failed, then 2 min (decisions.md 2026-12-03): measure after the
+	# first two tries, so the next one does not fall into the download.
+	on_udp() { [ "$(hubq '.relays[] | select(.name=="relay2") | .transport // ""')" = udp ]; }
+	t1=$(date +%s)
+	for n in 1 2; do
+		wait_for 90 on_udp || fail "udpblock: relay2 made no UDP try $n (transport $(hubq '.relays[] | select(.name=="relay2") | .transport'))"
+		wait_for 30 stream_alive || fail "udpblock: relay2 not back on tcp/wss after UDP try $n (transport $(hubq '.relays[] | select(.name=="relay2") | .transport'), state $(pv 2 state))"
+	done
+	tries=$(($(date +%s) - t1))
 	tr=$(hubq '.relays[] | select(.name=="relay2") | .transport')
 	before=$(pv 2 rx_data)
 	dl 60
 	got=$(($(pv 2 rx_data) - before))
 	share=$(awk -v g="$got" 'BEGIN { printf "%.0f", g * 100 / 60e6 }')
-	msg="udpblock: relay2 on $tr after ${took} s; 60 MB in ${DL_S} s, ${DL_MBPS} Mb/s, relay2 carried ${share}%"
+	msg="udpblock: relay2 on $tr after ${took} s, back from 2 UDP tries in ${tries} s; 60 MB in ${DL_S} s, ${DL_MBPS} Mb/s, relay2 carried ${share}%"
 	[ "$share" -ge 10 ] || fail "$msg, want relay2 >= 10%"
 	# More than one 8 Mb/s link: still bonded with relay2 on a stream transport
 	# (was >= 10; the CI runner sits at 9.4-10.6, decisions.md phase 14).

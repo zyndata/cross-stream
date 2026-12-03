@@ -75,7 +75,8 @@ type connSet struct {
 	mu      sync.Mutex
 	members []*member
 	want    int
-	filling bool
+	filling bool          // the filler runs (maybe asleep in backoff)
+	dialing bool          // the filler's dial is in flight
 	backoff time.Duration // before the next replacement dial
 	closedR uint64        // counters of members already closed
 	closedS uint64
@@ -115,16 +116,19 @@ func (s *connSet) publishLocked() {
 	s.live.Store(&snap)
 }
 
+// read hands each packet of m on as an exact-size copy of one read buffer
+// per member (a fresh 64 KiB buffer per packet cost ~47× the bytes and ~5×
+// the CPU of the copy).
 func (s *connSet) read(m *member) {
+	buf := make([]byte, MaxPacket)
 	for {
-		buf := make([]byte, MaxPacket)
 		n, err := m.Recv(buf)
 		if err != nil {
 			s.drop(m, err)
 			return
 		}
 		select {
-		case s.in <- buf[:n]:
+		case s.in <- append([]byte(nil), buf[:n]...):
 		case <-s.done:
 			return
 		}
@@ -150,7 +154,9 @@ func (s *connSet) removeLocked(m *member) bool {
 }
 
 // drop handles a failed member: the set ends when none is left and no dial
-// is running, otherwise a replacement is dialed.
+// is running (a filler asleep in backoff does not count: the path would sit
+// with no connection for up to maxMemberBackoff instead of redialing),
+// otherwise a replacement is dialed.
 func (s *connSet) drop(m *member, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,7 +168,7 @@ func (s *connSet) drop(m *member, err error) {
 	} else {
 		s.backoff = 0
 	}
-	if len(s.members) == 0 && !s.filling {
+	if len(s.members) == 0 && !s.dialing {
 		s.failLocked(err)
 		return
 	}
@@ -184,8 +190,7 @@ func (s *connSet) fill() {
 	for {
 		s.mu.Lock()
 		wait := s.backoff
-		if len(s.members) >= s.want || s.isDone() {
-			s.filling = false
+		if s.fillDoneLocked() {
 			s.mu.Unlock()
 			return
 		}
@@ -196,8 +201,16 @@ func (s *connSet) fill() {
 			case <-time.After(wait):
 			}
 		}
+		s.mu.Lock()
+		if s.fillDoneLocked() { // ended (no connection left) or resized while asleep
+			s.mu.Unlock()
+			return
+		}
+		s.dialing = true
+		s.mu.Unlock()
 		c, err := s.dial(s.ctx)
 		s.mu.Lock()
+		s.dialing = false
 		switch {
 		case err == nil && len(s.members) < s.want:
 			s.addLocked(c)
@@ -213,6 +226,15 @@ func (s *connSet) fill() {
 		}
 		s.mu.Unlock()
 	}
+}
+
+// fillDoneLocked stops the filler when the set is full or ended.
+func (s *connSet) fillDoneLocked() bool {
+	if len(s.members) < s.want && !s.isDone() {
+		return false
+	}
+	s.filling = false
+	return true
 }
 
 func (s *connSet) isDone() bool {

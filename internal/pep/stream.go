@@ -108,7 +108,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 	st.readOff += uint64(n)
 	s.granted -= n
-	if st.rcvMax-st.readOff < uint64(s.cfg.Window)/2 {
+	if s.wantGrantLocked(st) {
 		s.grantLocked(st)
 	}
 	return n, nil

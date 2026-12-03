@@ -105,7 +105,9 @@ func (d Dialer) Dial(ctx context.Context, ep wire.Endpoint) (Conn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("transport: dial %s: %w", ep, err)
 		}
-		return &udpConn{c: c.(*net.UDPConn)}, nil
+		uc := c.(*net.UDPConn)
+		TuneUDP(uc)
+		return &udpConn{c: uc}, nil
 	case wire.TransportTCP:
 		n := max(d.StreamConns, 1)
 		if n > MaxStreamConns {

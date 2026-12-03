@@ -113,19 +113,6 @@ const (
 	IPOverhead       = DatagramOverhead + wire.FrameHeaderLen + 4
 )
 
-// Path MTU probing (outer datagram sizes).
-var probeSizes = []int{1452, 1400, 1340, 1280}
-
-// Path MTU bounds. A path where no probe got through gets MinPathMTU: the
-// UDP payload of an IPv4 datagram that a 464XLAT carrier turns into a
-// 1280-byte IPv6 packet (1280 - 40 - 8).
-const (
-	MinPathMTU   = 1232
-	MinTunnelMTU = MinPathMTU - IPOverhead
-	probeRetries = 2
-	probeWait    = 3 * time.Second
-)
-
 // PathStats is a snapshot of one path's metrics.
 type PathStats struct {
 	ID          uint8         `json:"id"`
@@ -161,6 +148,7 @@ type PathStats struct {
 	TxPkts      uint64        `json:"tx_pkts"`      // datagrams sent
 	Twins       uint64        `json:"twins"`        // duplicate copies sent
 	PongsNeeded int           `json:"pongs_needed"` // anti-flap: PONGs to come back from DEAD
+	PongStreak  int           `json:"pong_streak"`  // PONGs since the path died, reset by a missed ping while DEAD; meaningful only in DEAD (> 0: on the way back)
 }
 
 // Stats is a snapshot of the engine.

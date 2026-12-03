@@ -81,7 +81,8 @@ type Status struct {
 	LogLevel *hublog.LevelState `json:"log_level,omitempty"`
 }
 
-// BondStatus are the hub-side bonding counters of the session.
+// BondStatus are the hub-side bonding and refused-packet counters of the
+// session.
 type BondStatus struct {
 	Queue     int    `json:"queue"`
 	Reorder   int    `json:"reorder"`
@@ -90,6 +91,13 @@ type BondStatus struct {
 	Delivered uint64 `json:"delivered"`
 	Dups      uint64 `json:"dups"`
 	Late      uint64 `json:"late"` // arrived after their seq was skipped
+	// Packets from the server the session refused before the bond saw
+	// them (download direction; the server's admin sessions count the
+	// upload one): RxTooOld were below the replay window (too late, e.g.
+	// behind a TCP/WSS stall), RxRejected failed authentication, repeated
+	// a counter or were too short.
+	RxTooOld   uint64 `json:"rx_too_old"`
+	RxRejected uint64 `json:"rx_rejected"`
 }
 
 // RelayStatus is one paired relay in Status.
@@ -302,7 +310,7 @@ func (d *Daemon) Status() Status {
 		st.TunnelMTU = rep.TunnelMTU
 		b := rep.Bond
 		st.Bond = &BondStatus{Queue: b.Queue, Reorder: b.Reorder, Skipped: b.Skipped, Dropped: b.Dropped,
-			Delivered: b.Delivered, Dups: b.Dups, Late: b.Late}
+			Delivered: b.Delivered, Dups: b.Dups, Late: b.Late, RxTooOld: rep.TooOld, RxRejected: rep.Rejected}
 		st.Redundant = b.Redundant
 		for _, p := range b.Paths {
 			paths[p.ID] = p
@@ -329,7 +337,7 @@ func (d *Daemon) Status() Status {
 		st.Relays = append(st.Relays, rs)
 	}
 	st.Uplinks = d.uplinkStatus(rep, perRelay)
-	st.Warnings = sharedIPWarnings(st.Relays, st.Uplinks)
+	st.Warnings = append(sharedIPWarnings(st.Relays, st.Uplinks), serverNetWarnings(st.Uplinks)...)
 	if d.cfg.LogLevel != nil {
 		ls := d.cfg.LogLevel.State()
 		st.LogLevel = &ls

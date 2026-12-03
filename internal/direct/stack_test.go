@@ -86,7 +86,7 @@ func (r *fakeRelay) serve(c net.Conn) {
 		return
 	}
 	_, _ = c.Write([]byte{wire.ProxyOK})
-	splice(c, out)
+	splice(c, out, nil)
 }
 
 func (r *fakeRelay) relay() Relay {

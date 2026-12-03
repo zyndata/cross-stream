@@ -29,6 +29,7 @@ const (
 	maxInFlight   = 512  // TCP connections being set up at once
 	DialTimeout   = 15 * time.Second
 	UDPIdle       = 60 * time.Second
+	CloseWait     = 60 * time.Second // a finished TCP flow waits this long for the client to take the rest and ACK the FIN
 	DefaultMTU    = 1500
 	sweepInterval = 10 * time.Second
 )
@@ -59,12 +60,13 @@ type Config struct {
 // Stack terminates the clients' TCP and UDP flows from the TUN in a gVisor
 // netstack and forwards each through one relay's proxy role (DIRECT mode).
 type Stack struct {
-	cfg    Config
-	st     *stack.Stack
-	ep     *channel.Endpoint
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cfg       Config
+	closeWait time.Duration // CloseWait; tests shorten it
+	st        *stack.Stack
+	ep        *channel.Endpoint
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 
 	mu       sync.Mutex
 	closed   bool
@@ -97,8 +99,8 @@ func New(cfg Config) (*Stack, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &Stack{cfg: cfg, sel: newSelector(), flows: make(map[FlowKey]*flow), byID: make(map[uint32]*flow),
-		perRelay: make(map[string]int)}
+	s := &Stack{cfg: cfg, closeWait: CloseWait, sel: newSelector(), flows: make(map[FlowKey]*flow),
+		byID: make(map[uint32]*flow), perRelay: make(map[string]int)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.st = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},

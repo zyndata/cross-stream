@@ -153,6 +153,12 @@ type Stats struct {
 	// Dropped: packets the relay dropped (filters, limits, unknown sender;
 	// cumulative since the relay started) — a hub-side upload diagnostic.
 	Dropped uint64 `json:"dropped,omitempty"`
+	// SendErrorsUp/Down: packets the phone failed to send to the server
+	// over cellular / to the hub over Wi-Fi (the kernel or a full stream
+	// queue refused them; cumulative since the relay started). Phone-side
+	// loss, as opposed to carrier loss. Optional: older hubs ignore them.
+	SendErrorsUp   uint64 `json:"send_errors_up,omitempty"`
+	SendErrorsDown uint64 `json:"send_errors_down,omitempty"`
 }
 
 // Leaving announces that the relay stops (R→H).

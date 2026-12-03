@@ -6,14 +6,11 @@ import (
 	"github.com/zyndata/cross-stream/internal/wire"
 )
 
-// probeTSBit marks MTU probe timestamps.
-const probeTSBit = 1 << 63
-
 // tickGranularity is the longest Tick may sleep while nothing else is due.
 const tickGranularity = 10 * time.Millisecond
 
 // ackStale: an ACK path not heard from this long gets a second ACK copy on
-// the next best path.
+// the next best path, whatever that path is (see sendAcks).
 const ackStale = 100 * time.Millisecond
 
 // Tick runs the timers (liveness, pings, loss detection, ACKs, reorder hold,
@@ -31,9 +28,10 @@ func (e *Engine) Tick() time.Time {
 	gapEnd := e.recv.tick(now, e.holdTime(), e.cfg.Deliver)
 	e.flush(now)
 	aggDue := e.flushAggDue(now)
+	e.ipLimit.Store(int32(e.ipLimitLocked()))
 
 	next := now.Add(tickGranularity)
-	if len(e.queue) > 0 || len(e.rtq) > 0 || len(e.rtx) > 0 || len(e.relq) > 0 {
+	if len(e.queue) > 0 || len(e.rtq) > 0 || len(e.rtx) > 0 || len(e.relq) > 0 || len(e.relctl) > 0 {
 		next = now.Add(time.Millisecond)
 	}
 	if _, due := e.recv.ackDue(now); !due.IsZero() {
@@ -70,7 +68,7 @@ func (e *Engine) updateStates(now time.Time) {
 	for _, p := range e.order {
 		switch p.state {
 		case Dead:
-			if p.dropMissed(now) > 0 {
+			if p.markMissed(now) > 0 {
 				p.pongStreak = 0
 			}
 		default:
@@ -140,31 +138,6 @@ func (e *Engine) sendPings(now time.Time) {
 	}
 }
 
-// probeMTU sends the padded MTU probes of an alive path.
-func (e *Engine) probeMTU(now time.Time, p *path) {
-	if p.state == Dead || now.Before(p.nextProbe) {
-		return
-	}
-	if p.probesLeft == 0 {
-		if p.mtu == 0 && !p.nextProbe.IsZero() {
-			p.mtu = MinPathMTU
-		}
-		return
-	}
-	if p.mtu >= probeSizes[0] {
-		p.probesLeft = 0
-		return
-	}
-	p.probesLeft--
-	p.nextProbe = now.Add(probeWait)
-	for i, size := range probeSizes {
-		ts := probeTSBit | e.ts(now)<<2 | uint64(i) // never equal to a plain ping's ts
-		p.probes[ts] = size
-		pad := size - DatagramOverhead - wire.FrameHeaderLen - 8
-		e.transmit(now, p, &wire.Ping{TS: ts, Padding: pad})
-	}
-}
-
 // onPong handles a PONG on p: RTT sample, MTU probe result, path recovery.
 func (e *Engine) onPong(now time.Time, p *path, f *wire.Pong) {
 	if size, ok := p.probes[f.TS]; ok {
@@ -188,6 +161,13 @@ func (e *Engine) onPong(now time.Time, p *path, f *wire.Pong) {
 	switch p.state {
 	case Dead:
 		if p.pongStreak >= p.pongsToAlive() {
+			// Back. An RTT estimate above twice this fresh PONG's is stale
+			// (late PONGs a stall held back, or an old srtt) and would keep
+			// the path guarded for seconds: it restarts from this PONG.
+			if rtt := now.Sub(e.tsTime(f.TS)); 2*rtt < p.rtt.srtt {
+				p.rtt = rttEstimator{}
+				p.rtt.sample(rtt)
+			}
 			e.setState(p, Alive, now)
 		}
 	case Suspect:
@@ -198,9 +178,9 @@ func (e *Engine) onPong(now time.Time, p *path, f *wire.Pong) {
 	}
 }
 
-// ackPaths returns the best and second best path for ACKs and control
-// frames: not dead, recently heard, not capped, lowest RTT.
-func (e *Engine) ackPaths(now time.Time) (best, second *path) {
+// ackBetter reports whether a is a better path for ACKs and control frames
+// than b: recently heard first, then ALIVE and not capped, then lowest RTT.
+func ackBetter(now time.Time, a, b *path) bool {
 	rank := func(p *path) int {
 		r := 0
 		if now.Sub(p.lastRecv) > max(250*time.Millisecond, p.srtt()) {
@@ -211,29 +191,54 @@ func (e *Engine) ackPaths(now time.Time) (best, second *path) {
 		}
 		return r
 	}
-	better := func(a, b *path) bool {
-		ra, rb := rank(a), rank(b)
-		if ra != rb {
-			return ra < rb
-		}
-		return a.srtt() < b.srtt()
+	ra, rb := rank(a), rank(b)
+	if ra != rb {
+		return ra < rb
 	}
+	return a.srtt() < b.srtt()
+}
+
+// ackPaths returns the best and second best path for ACKs and control
+// frames: not dead, recently heard, not capped, lowest RTT.
+func (e *Engine) ackPaths(now time.Time) (best, second *path) {
 	for _, p := range e.order {
 		if p.state == Dead {
 			continue
 		}
 		switch {
-		case best == nil || better(p, best):
+		case best == nil || ackBetter(now, p, best):
 			best, second = p, best
-		case second == nil || better(p, second):
+		case second == nil || ackBetter(now, p, second):
 			second = p
 		}
 	}
 	return best, second
 }
 
-// sendAcks sends the pending ACK frames on the best path (and a copy on the
-// second best when the best was not heard from lately).
+// ackCopyPath returns the path that takes a copy of every ACK besides best:
+// the best ALIVE normal path other than best (see ackCopy), or nil. It is
+// not simply the second ACK path: an ALIVE secondary path with a lower RTT
+// ranks there and would leave the normal paths without a copy.
+func (e *Engine) ackCopyPath(now time.Time, best *path) *path {
+	var cp *path
+	for _, p := range e.order {
+		if p == best || !p.ackCopy() {
+			continue
+		}
+		if cp == nil || ackBetter(now, p, cp) {
+			cp = p
+		}
+	}
+	return cp
+}
+
+// sendAcks sends the pending ACK frames on the best path, and a copy on the
+// second best when the best was not heard from lately, else on the best
+// ALIVE normal path other than the best. The receiver hears only its side of
+// a path: a stall in the best path's return direction held the ACKs of
+// every path, which then declared their data lost and turned SUSPECT. A
+// secondary, backup, sleeping, capped or off path gets the copy only in the
+// first case.
 func (e *Engine) sendAcks(now time.Time) {
 	best, second := e.ackPaths(now)
 	if best == nil {
@@ -244,9 +249,20 @@ func (e *Engine) sendAcks(now time.Time) {
 	}
 	frames := e.recv.acks(now)
 	e.transmit(now, best, frames...)
+	cp := e.ackCopyPath(now, best)
 	if second != nil && now.Sub(best.lastRecv) > ackStale {
-		e.transmit(now, second, frames...)
+		cp = second
 	}
+	if cp != nil {
+		e.transmit(now, cp, frames...)
+	}
+}
+
+// ackCopy reports whether p may take a copy of every ACK while the best ACK
+// path is heard: ALIVE, normal priority, not off or capped.
+func (p *path) ackCopy() bool {
+	cls, ok := p.dataClass()
+	return ok && cls == Normal && p.state == Alive
 }
 
 // holdTime is the reorder hold for the current path RTTs.

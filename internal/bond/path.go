@@ -8,8 +8,9 @@ import (
 
 // pingRec is one PING waiting for its PONG.
 type pingRec struct {
-	ts   uint64
-	sent time.Time
+	ts     uint64
+	sent   time.Time
+	missed bool // counted missed while DEAD: its late PONG is an RTT sample only
 }
 
 // sentPacket is one transmission of a sequenced IP packet.
@@ -69,6 +70,7 @@ type path struct {
 	mtu        int
 	probesLeft int
 	nextProbe  time.Time
+	floorAt    time.Time      // MinPathMTU probe due unless a bigger one got through (zero = none)
 	probes     map[uint64]int // ts -> probe size
 
 	nextSend time.Time // pacing
@@ -158,14 +160,15 @@ func (p *path) pongTimeout() time.Duration {
 }
 
 // missedPings counts outstanding pings older than the pong timeout and drops
-// the ones too old to matter.
+// the ones too old to matter. Pings already counted while the path was DEAD
+// belong to that period and do not count again.
 func (p *path) missedPings(now time.Time) int {
 	to := p.pongTimeout()
 	n := 0
 	keep := p.pings[:0]
 	for _, r := range p.pings {
 		age := now.Sub(r.sent)
-		if age >= to {
+		if age >= to && !r.missed {
 			n++
 		}
 		if age < 10*time.Second {
@@ -176,34 +179,51 @@ func (p *path) missedPings(now time.Time) int {
 	return n
 }
 
-// dropMissed removes pings past the pong timeout and returns how many.
-func (p *path) dropMissed(now time.Time) int {
+// markMissed marks a DEAD path's pings past the pong timeout as missed and
+// returns how many were newly marked: each ping counts once. Like
+// missedPings it keeps the records for 10 s, so a late PONG is still an RTT
+// sample and the timeout of a path slower than its old srtt grows to its real
+// RTT (dropping them kept a path above max(2 × srtt, 300 ms) DEAD for good).
+func (p *path) markMissed(now time.Time) int {
 	to := p.pongTimeout()
+	n := 0
 	keep := p.pings[:0]
 	for _, r := range p.pings {
-		if now.Sub(r.sent) < to {
+		age := now.Sub(r.sent)
+		if age >= to && !r.missed {
+			r.missed = true
+			n++
+		}
+		if age < 10*time.Second {
 			keep = append(keep, r)
 		}
 	}
-	n := len(p.pings) - len(keep)
 	p.pings = keep
 	return n
 }
 
-// onPong handles a PONG for ts; it returns the RTT and whether ts was known.
+// onPong handles a known PONG for ts: an RTT sample and, unless its ping was
+// already counted missed (late), one more PONG in the streak. A burst of late
+// PONGs after a stall therefore never brings a DEAD path back by itself.
 func (p *path) onPong(now time.Time, sent time.Time, ts uint64) {
 	rtt := now.Sub(sent)
 	p.rtt.sample(rtt)
 	p.cc.onRTT(now, rtt)
 	// Drop this ping and every older one (lost or reordered: either way not missed any more).
+	late := false
 	keep := p.pings[:0]
 	for _, r := range p.pings {
-		if r.ts > ts {
+		switch {
+		case r.ts > ts:
 			keep = append(keep, r)
+		case r.ts == ts:
+			late = r.missed
 		}
 	}
 	p.pings = keep
-	p.pongStreak++
+	if !late {
+		p.pongStreak++
+	}
 }
 
 // lossTimeout is the age at which an unacked packet counts as lost: 9/8 of
@@ -288,5 +308,6 @@ func (p *path) stats(now time.Time) PathStats {
 		TxRate: p.txMeter.get(now), RxRate: p.rxMeter.get(now), MTU: p.mtu,
 		Retransmit: p.retrans, Lost: p.lost, Capped: p.capped(), Used: p.used,
 		Stream: p.stream, Guarded: p.guarded, TxPkts: p.txPkts, Twins: p.twins, PongsNeeded: p.pongsToAlive(),
+		PongStreak: p.pongStreak,
 	}
 }

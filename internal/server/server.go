@@ -57,6 +57,8 @@ type Server struct {
 	adm    *admin.Service
 	// started is when New ran (server info).
 	started time.Time
+	// icmpRate limits ICMP "fragmentation needed" per source IP (pmtu.go).
+	icmpRate *rateLimiter
 
 	streams *transport.Server // TCP and WSS connections
 	tcpLns  []net.Listener
@@ -95,7 +97,7 @@ func New(o Options) (*Server, error) {
 	s := &Server{
 		o: o, log: o.Log, egress: o.Config.Egress(), hsRate: newRateLimiter(HandshakeRate, HandshakeBurst, MaxRateSources),
 		byID: map[uint32]*hubSession{}, byName: map[string]*hubSession{}, byIP: map[netip.Addr]*hubSession{},
-		initTS: map[string]int64{}, started: o.Now(),
+		initTS: map[string]int64{}, started: o.Now(), icmpRate: newRateLimiter(pmtuICMPRate, pmtuICMPBurst, pmtuICMPSources),
 	}
 	s.adm = s.newAdmin()
 	s.streams = &transport.Server{Log: o.Log, MaxPerIP: MaxStreamConnsPerIP,
@@ -124,7 +126,10 @@ func (s *Server) Listen(ctx context.Context) (err error) {
 		if err != nil {
 			return fmt.Errorf("listen %s: %w", addr, err)
 		}
-		s.conns = append(s.conns, pc.(*net.UDPConn))
+		uc := pc.(*net.UDPConn)
+		rcv, snd := transport.TuneUDP(uc)
+		s.log.Info("udp socket buffers", "addr", addr, "rcvbuf", rcv, "sndbuf", snd)
+		s.conns = append(s.conns, uc)
 	}
 	if err := s.listenStreams(ctx); err != nil {
 		return err

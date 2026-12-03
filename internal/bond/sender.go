@@ -63,7 +63,7 @@ func (e *Engine) flush(now time.Time) {
 			e.rtx = e.rtx[1:]
 			continue
 		}
-		p := e.pick(now, IPOverhead+len(sp.pkt), sp.path, 0, false)
+		p := e.resendPath(now, sp)
 		if p == nil {
 			break
 		}
@@ -73,7 +73,7 @@ func (e *Engine) flush(now time.Time) {
 	maxWait := e.queueMaxDelay()
 	for len(e.rtq) > 0 { // priority packets first (critical; real-time in min_latency)
 		q := e.rtq[0]
-		if now.Sub(q.at) >= 2*maxWait {
+		if now.Sub(q.at) >= 2*maxWait || e.fitsNoPath(IPOverhead+len(q.pkt)) {
 			e.rtq[0] = queued{}
 			e.rtq = e.rtq[1:]
 			e.dropped++
@@ -91,23 +91,18 @@ func (e *Engine) flush(now time.Time) {
 	if len(e.rtq) == 0 {
 		e.rtq = nil
 	}
-	for len(e.queue) > 0 || len(e.relq) > 0 {
+	e.flushRelCtl(now)  // PEP setup and window grants: never behind bulk data
+	relBlocked := false // the reliable head found no path: the IP queue goes on alone
+	for len(e.queue) > 0 || (len(e.relq) > 0 && !relBlocked) {
 		// The IP queue and the reliable queue take turns (one packet each),
 		// so neither PEP streams nor packet-mode flows starve the other.
-		if len(e.relq) > 0 && (len(e.queue) == 0 || e.relTurn) {
-			q := e.relq[0]
-			p := e.pick(now, IPOverhead+len(q.pkt), nil, now.Sub(q.at), false)
-			if p == nil {
-				break
-			}
-			e.popReliable()
-			e.relTurn = false
-			e.sendNew(now, p, q.pkt, pktClass{}, e.appLimited(now, p, IPOverhead+len(q.pkt)))
+		if len(e.relq) > 0 && !relBlocked && (len(e.queue) == 0 || e.relTurn) {
+			relBlocked = !e.sendRelHead(now) // without a path it keeps its turn for the next flush
 			continue
 		}
 		q := e.queue[0]
 		wait := now.Sub(q.at)
-		if e.dropHead(now, wait, maxWait) {
+		if e.fitsNoPath(IPOverhead+len(q.pkt)) || e.dropHead(now, wait, maxWait) {
 			e.queue[0] = queued{}
 			e.queue = e.queue[1:]
 			e.dropped++
@@ -126,9 +121,9 @@ func (e *Engine) flush(now time.Time) {
 	if len(e.queue) == 0 {
 		e.queue = nil
 	}
-	if len(e.queue) == 0 && len(e.relq) == 0 && len(e.rtx) == 0 {
+	if len(e.queue) == 0 && len(e.relq) == 0 && len(e.relctl) == 0 && len(e.rtx) == 0 {
 		for _, p := range e.order {
-			if p.inflight+max(p.mtu, MinPathMTU) <= p.cc.cwnd(p.minRTTEst()) {
+			if p.inflight+p.maxDatagram() <= p.cc.cwnd(p.minRTTEst()) {
 				p.markAppLimited()
 			}
 		}
@@ -172,16 +167,24 @@ func (e *Engine) dropHead(now time.Time, wait, maxWait time.Duration) bool {
 }
 
 // queueMaxDelay is how long a packet may wait for a path: 1.5 × the largest
-// path RTT (a path at its in-flight cap frees room once per RTT), within
-// QueueMaxDelay..QueueMaxDelayCap.
+// RTT of the paths that take queued packets (a path at its in-flight cap
+// frees room once per RTT), within QueueMaxDelay..QueueMaxDelayCap. Like
+// pick it skips guarded, off, capped and sleeping paths, and backup paths
+// while a normal or secondary one is up: one slow idle path held the whole
+// queue up to 0.5 s.
 func (e *Engine) queueMaxDelay() time.Duration {
-	var hi time.Duration
+	var hi [3]time.Duration // by classRank
 	for _, p := range e.order {
-		if p.state != Dead && p.rtt.has {
-			hi = max(hi, p.rtt.srtt)
+		cls, ok := p.dataClass()
+		if ok && !p.guarded && p.rtt.has && (p.state == Alive || p.state == Suspect) {
+			hi[classRank(cls)] = max(hi[classRank(cls)], p.rtt.srtt)
 		}
 	}
-	return min(max(hi*3/2, QueueMaxDelay), QueueMaxDelayCap)
+	top := max(hi[0], hi[1]) // secondary paths take the overflow
+	if top == 0 {
+		top = hi[2]
+	}
+	return min(max(top*3/2, QueueMaxDelay), QueueMaxDelayCap)
 }
 
 // appLimited reports, right after the packet about to go on p left its
@@ -264,7 +267,7 @@ func (e *Engine) pick(now time.Time, size int, avoid *path, headWait time.Durati
 	var tiers [3][]*path // normal, secondary, backup
 	for _, p := range e.order {
 		cls, ok := p.dataClass()
-		if !ok || p.guarded || (p.mtu > 0 && size > p.mtu) {
+		if !ok || p.guarded || size > p.maxDatagram() {
 			continue
 		}
 		switch {

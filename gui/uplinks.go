@@ -33,6 +33,7 @@ type uplinkStatus struct {
 	Bond      *pathStats    `json:"bond"`
 	Modem     *modemInfo    `json:"modem"`
 	SameIPAs  string        `json:"same_ip_as"`
+	SameNet   bool          `json:"same_net_server"`
 	Flows     int           `json:"direct_flows"`
 	Captive   *captiveProbe `json:"captive"`
 }
@@ -103,6 +104,9 @@ type UplinkView struct {
 	// NoInternet: the last probe found no internet behind the link (the
 	// login page state is State "captive").
 	NoInternet bool `json:"no_internet,omitempty"`
+	// SameNetServer: the link goes out from the server's own public IP, so
+	// it cannot reach the server (no hairpin NAT on that router).
+	SameNetServer bool `json:"same_net_server,omitempty"`
 }
 
 // UplinkParams are what the frontend changes on a local link; nil fields
@@ -170,7 +174,7 @@ func (t *tracker) uplink(u uplinkStatus) UplinkView {
 		State: u.State, Present: u.Present, Addr: u.Addr, Transport: u.Transport,
 		Priority: or(u.Path.Priority, defaultPrio), Up: or(u.Path.Up, defaultDirOn), Down: or(u.Path.Down, defaultDirOn),
 		RateKbps: u.Path.RateKbps, Limits: u.Limits, UsedMB: float64(u.UsedNow) / 1e6, SameIPAs: u.SameIPAs,
-		DirectFlows: u.Flows}
+		DirectFlows: u.Flows, SameNetServer: u.SameNet}
 	uv.NoInternet = u.Captive != nil && u.Captive.State == "no_internet"
 	uv.Limits.CapPeriod = or(uv.Limits.CapPeriod, "session")
 	uv.Limits.OverCap = or(uv.Limits.OverCap, "stop")

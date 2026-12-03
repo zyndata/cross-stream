@@ -211,5 +211,14 @@ func (e *Engine) killPath(now time.Time, p *path) {
 	p.agg, p.aggSize = nil, 0
 	p.noteDeath(now)
 	e.setState(p, Dead, now)
+	// Probe fast like a new path, so a path that only stalled is back about
+	// 3 PING intervals after the stall; it is long-dead (1 s) after
+	// FastProbeFor. A flapping path keeps the 1 s probing: that makes its
+	// doubled PONG count (anti-flap) a multi-second hold-down.
+	if p.pongsToAlive() == PongsToAlive {
+		p.fastProbe(now)
+	} else {
+		p.fastProbeUntil = time.Time{}
+	}
 	e.flush(now)
 }

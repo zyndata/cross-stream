@@ -14,7 +14,8 @@ func TestUplinkOf(t *testing.T) {
 		a    adapter
 		want uplink.Kind // "" = not an uplink
 	}{
-		{"android usb", adapter{Name: "Ethernet 3", Description: "Remote NDIS based Internet Sharing Device", IfType: 6, Up: true, Addr: addr, Gateway: gw}, uplink.KindUSB},
+		{"android usb", adapter{Name: "Ethernet 3", Description: "Remote NDIS based Internet Sharing Device", IfType: 6, Up: true, Addr: addr, Gateway: gw,
+			GUID: "{0A1B2C3D-0000-4000-8000-000000000001}"}, uplink.KindUSB},
 		{"iphone usb", adapter{Name: "Ethernet 4", Description: "Apple Mobile Device Ethernet", IfType: 6, Up: true, Addr: addr, Gateway: gw}, uplink.KindUSB},
 		{"wwan", adapter{Name: "Komórkowe", Description: "Generic Mobile Broadband Adapter", IfType: 243, Up: true, Addr: addr, Gateway: gw}, uplink.KindModem},
 		{"wifi client", adapter{Name: "Wi-Fi", Description: "Intel(R) Wi-Fi 6 AX201 160MHz", IfType: 71, Up: true, Addr: addr, Gateway: gw}, uplink.KindWiFi},
@@ -33,6 +34,9 @@ func TestUplinkOf(t *testing.T) {
 			if ok != (tt.want != "") || (ok && i.Kind != tt.want) {
 				t.Fatalf("uplinkOf = %+v %v, want kind %q", i, ok, tt.want)
 			}
+			if ok && tt.a.GUID != "" && i.Key() != "usb:"+tt.a.GUID {
+				t.Fatalf("key %q, want the adapter GUID", i.Key())
+			}
 		})
 	}
 }
@@ -43,7 +47,7 @@ func TestScanUplinksRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, u := range ups {
-		t.Logf("uplink %q kind=%s addr=%s gw=%s metric=%d", u.Name, u.Kind, u.Addr, u.Gateway, u.Metric)
+		t.Logf("uplink %q kind=%s device=%s addr=%s gw=%s metric=%d", u.Name, u.Kind, u.Device, u.Addr, u.Gateway, u.Metric)
 	}
 	as, _ := adapters()
 	for _, a := range as {

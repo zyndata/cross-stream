@@ -31,10 +31,10 @@ var (
 	ErrFull     = errors.New("uplink: no free path id")
 )
 
-// Link is a known local uplink, remembered by MAC address (Key).
+// Link is a known local uplink, remembered by its USB device or MAC (Key).
 type Link struct {
 	ID      string `json:"id"`  // u1, u2, …
-	Key     string `json:"key"` // MAC, or "if:<name>" without one
+	Key     string `json:"key"` // Iface.Key: "usb:<device>", MAC, or "if:<name>"
 	Name    string `json:"name"`
 	Kind    Kind   `json:"kind"`
 	Iface   string `json:"iface"` // last seen interface name
@@ -142,10 +142,14 @@ func Defaults(i Iface, now time.Time) Link {
 func (r *Registry) Seen(i Iface, now time.Time) (l Link, isNew bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if k := slices.IndexFunc(r.d.Links, func(l Link) bool { return l.Key == i.Key() }); k >= 0 {
+	k := slices.IndexFunc(r.d.Links, func(l Link) bool { return l.Key == i.Key() })
+	if k < 0 { // saved before USB tethers were keyed by device: re-key it
+		k = slices.IndexFunc(r.d.Links, func(l Link) bool { return l.Key == i.legacyKey() })
+	}
+	if k >= 0 {
 		l = r.d.Links[k]
-		changed := l.Iface != i.Name || l.Kind != i.Kind
-		l.Iface, l.Kind, l.LastSeen = i.Name, i.Kind, now.UTC()
+		changed := l.Iface != i.Name || l.Kind != i.Kind || l.Key != i.Key()
+		l.Key, l.Iface, l.Kind, l.LastSeen = i.Key(), i.Name, i.Kind, now.UTC()
 		r.d.Links[k] = l
 		if changed {
 			err = r.saveLocked()

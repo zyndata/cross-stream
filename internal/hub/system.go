@@ -335,14 +335,16 @@ func tunnelAddr(e Enrollment) netip.Addr {
 func (d *Daemon) systemLoop(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	var lastPower, lastFwd time.Time
+	var lastPower, lastFwd, lastTick time.Time
 	lastUsage := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			d.updateMode(now)
+			woke := !lastTick.IsZero() && tickGap(lastTick, now) >= WakeGap
+			lastTick = now
+			d.updateMode(now, woke)
 			d.uplinkTick(now)
 			d.bypassTick(now)
 			d.eventTick(d.Status())
@@ -362,8 +364,9 @@ func (d *Daemon) systemLoop(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) updateMode(now time.Time) {
-	in := ModeInputs{Silence: time.Duration(math.MaxInt64)}
+// updateMode feeds the mode machine; woke: this tick came after a sleep.
+func (d *Daemon) updateMode(now time.Time, woke bool) {
+	in := ModeInputs{Silence: time.Duration(math.MaxInt64), Woke: woke}
 	if c := d.client.Load(); c != nil {
 		in.Session = c.Up()
 		if last := c.LastRecv(); !last.IsZero() {

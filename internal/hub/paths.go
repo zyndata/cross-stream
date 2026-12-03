@@ -2,6 +2,8 @@ package hub
 
 import (
 	"net/netip"
+	"slices"
+	"time"
 
 	"github.com/zyndata/cross-stream/internal/bond"
 	"github.com/zyndata/cross-stream/internal/session"
@@ -29,24 +31,34 @@ func hubConfig(f wire.PathConfig) bond.PathConfig {
 
 // AddPath adds or updates a relay path: via delivers outer packets to the
 // server through the relay, addr is the relay's data address. A new path is
-// probed before it carries data; an existing one is re-probed at once.
+// probed before it carries data; an existing one (a relay or local link that
+// reconnected, maybe over another network or transport) is re-probed at once
+// and learns its MTU again.
 func (c *Client) AddPath(id uint8, addr netip.AddrPort, via session.Sender, cfg wire.PathConfig) {
 	c.init()
 	cfg.PathID = id
 	c.pmu.Lock()
 	c.paths[id] = &clientPath{via: via, addr: addr, cfg: cfg}
+	if !slices.Contains(c.added, id) {
+		c.added = append(c.added, id)
+	}
 	used := c.used[id]
 	c.pmu.Unlock()
 	if s := c.sess.Load(); s != nil {
 		s.SetPathConfig(id, hubConfig(cfg))
 		s.AddPath(id, addr, via, false)
+		s.Bond().ReprobeMTU(id, 0)
 		s.Bond().SetUsed(id, used)
 		c.sendConfig(s, false)
 	}
+	c.wake() // a waiting handshake sends at once, or next on this path
 }
 
 // RemovePath drops a relay path (the relay left) and tells the server with
-// PATH_GONE.
+// PATH_GONE. The path goes first, so PATH_GONE goes out on one of the
+// others: the leaving relay or the stopped link (often the best path) would
+// drop it, and the server would keep sending into the path until its own
+// detection.
 func (c *Client) RemovePath(id uint8) {
 	c.init()
 	c.pmu.Lock()
@@ -55,10 +67,10 @@ func (c *Client) RemovePath(id uint8) {
 	c.pmu.Unlock()
 	if s := c.sess.Load(); s != nil {
 		c.recordUsed(s)
+		s.RemovePath(id)
 		if err := s.Send(&wire.PathGone{PathID: id}); err != nil {
 			c.Log.Debug("path gone", "path", id, "err", err)
 		}
-		s.RemovePath(id)
 	}
 }
 
@@ -83,6 +95,14 @@ func (c *Client) PathLost(id uint8) {
 func (c *Client) SetPathStream(id uint8, stream bool) {
 	if s := c.sess.Load(); s != nil {
 		s.Bond().SetStream(id, stream)
+	}
+}
+
+// ReprobePathMTU makes a path learn its MTU again (its transport or network
+// changed); the first probes go out after the given delay.
+func (c *Client) ReprobePathMTU(id uint8, after time.Duration) {
+	if s := c.sess.Load(); s != nil {
+		s.Bond().ReprobeMTU(id, after)
 	}
 }
 
@@ -222,9 +242,13 @@ type PathReport struct {
 	Bond      bond.Stats
 	Observed  map[uint8]netip.AddrPort
 	TunnelMTU int
+	// Packets from the server the session refused (session.Stats): below
+	// the replay window, or failed authentication / repeated a counter.
+	TooOld, Rejected uint64
 }
 
-// Report returns the current session's bonding stats and observed addresses.
+// Report returns the current session's bonding stats, refused-packet
+// counters and observed addresses.
 func (c *Client) Report() PathReport {
 	c.init()
 	r := PathReport{Observed: make(map[uint8]netip.AddrPort)}
@@ -232,7 +256,9 @@ func (c *Client) Report() PathReport {
 	if s == nil {
 		return r
 	}
-	r.Up, r.Bond, r.TunnelMTU = true, s.Bond().Stats(), s.Bond().TunnelMTU()
+	ss := s.Stats()
+	r.Up, r.Bond, r.TunnelMTU = true, ss.Bond, s.Bond().TunnelMTU()
+	r.TooOld, r.Rejected = ss.TooOld, ss.Rejected
 	c.pmu.Lock()
 	for id, a := range c.obs {
 		r.Observed[id] = a

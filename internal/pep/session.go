@@ -17,7 +17,7 @@ import (
 
 // Defaults (architecture.md "Performance Enhancing Proxy — PEP").
 const (
-	DefaultWindow     = 4 << 20   // per-stream receive window
+	DefaultWindow     = 4 << 20   // largest per-stream receive window (it starts at InitWindow)
 	DefaultMemCap     = 256 << 20 // receive windows granted per session, in total
 	MinWindow         = 64 << 10  // credit a stream gets even when the cap is used up (at most Window/4)
 	DefaultMaxStreams = 4096
@@ -392,27 +392,6 @@ func (s *Session) sendLocked(frames ...wire.Frame) error {
 	return nil
 }
 
-// grantLocked extends st's receive window to readOff + Window as far as the
-// session memory cap allows, and tells the peer when it changed.
-func (s *Session) grantLocked(st *Stream) {
-	want := st.readOff + uint64(s.cfg.Window)
-	if st.finished || want <= st.rcvMax {
-		return
-	}
-	// Every stream keeps at least MinWindow of credit, cap or not: idle
-	// streams hold their full windows, and a new one must still move.
-	avail := max(s.cfg.MemCap-s.granted, min(MinWindow, s.cfg.Window/4)-int(st.rcvMax-st.readOff))
-	inc := min(int(want-st.rcvMax), avail)
-	if inc <= 0 {
-		return
-	}
-	st.rcvMax += uint64(inc)
-	s.granted += inc
-	if st.announced { // the first window goes out with OPEN / OPEN_RESULT
-		_ = s.sendLocked(&wire.StreamWindow{StreamID: st.id, MaxOffset: st.rcvMax})
-	}
-}
-
 // removeLocked drops st from the table, returns its grant and ends it.
 func (s *Session) removeLocked(st *Stream, err error) {
 	if st.finished {
@@ -542,7 +521,7 @@ func (s *Session) tick(now time.Time) {
 			s.resetLocked(st, ResetIdle, false, true)
 			continue
 		}
-		if st.rcvMax-st.readOff < uint64(s.cfg.Window)/2 {
+		if s.wantGrantLocked(st) {
 			s.grantLocked(st)
 		}
 	}

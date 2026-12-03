@@ -166,8 +166,15 @@ between them.
   It may later front the WSS fallback (`wss://host:443/xs`, phase 10).
 - Dynamic public IP: `/ip cloud set ddns-enabled=yes` → `xxxx.sn.mynetname.net`
   (`/ip cloud print`); optionally a CNAME from an own domain in Cloudflare, DNS only
-  (grey cloud). Hub and relay resolve the name when they connect; an IP change drops the
-  session until reconnect.
+  (grey cloud). Hub and relay resolve the name when they connect; after an IP change the
+  hub, while no path works, looks the name up again (after 30 s, 1, 2, 4 and 8 min, then
+  every 5 min) and makes every path redial when the address differs. A hub that cannot
+  resolve names then (no link of its own: phone relays only) sends the relays their
+  endpoint again at the same times instead, and each phone looks the name up itself. So
+  the session is back 30 s to a few minutes after the DNS record changes (plus its TTL).
+  Limit: the hub's own links (USB phone, modem) use the hub's resolver; a hub whose only
+  paths are its own links and whose DNS goes through the tunnel needs an `xs-hubd`
+  restart after the change.
 - MikroTik: static DHCP lease for the PC, then
   `/ip firewall nat add chain=dstnat in-interface-list=WAN protocol=udp dst-port=51900,443 action=dst-nat to-addresses=<PC LAN IP>`
   (the default config accepts dst-nat'ed traffic, no extra filter rule).

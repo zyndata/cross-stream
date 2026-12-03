@@ -23,7 +23,10 @@ func IsReliable(pkt []byte) bool { return len(pkt) > 0 && pkt[0]>>4 == 2 }
 // are re-sent until acked, never dropped from the queue and delivered by the
 // peer's Receive at once (no reorder hold). full reports whether the backlog
 // waiting for a first transmission reached ReliableBacklogMax; the caller
-// should then wait for Room before queueing more stream data.
+// should then wait for Room before queueing more stream data. A small
+// payload of control frames only (see controlOnly) skips the backlog: it is
+// sent first and with a copy on a second path, like a TCP SYN (a RESET of a
+// stream with queued data stays behind that data).
 func (e *Engine) SendReliable(b []byte) (full bool, err error) {
 	if !IsReliable(b) {
 		return false, ErrNotReliable
@@ -31,10 +34,15 @@ func (e *Engine) SendReliable(b []byte) (full bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.cfg.Now()
-	e.relq = append(e.relq, queued{pkt: append([]byte(nil), b...), at: now})
-	e.relBytes += len(b)
+	q := queued{pkt: append([]byte(nil), b...), at: now}
+	if controlOnly(b) {
+		e.relctl = append(e.relctl, q)
+	} else {
+		e.relq = append(e.relq, q)
+		e.relBytes += len(b)
+	}
 	e.flush(now)
-	if len(e.relq) > 0 {
+	if len(e.relq) > 0 || len(e.relctl) > 0 {
 		e.kick()
 	}
 	full = e.relBytes >= ReliableBacklogMax
@@ -67,6 +75,33 @@ func (e *Engine) noteRoom() {
 	}
 }
 
+// sendRelHead sends the head of the reliable queue; false when no path can
+// take it now. A head bigger than reliableFit is re-chunked first.
+func (e *Engine) sendRelHead(now time.Time) bool {
+	if IPOverhead+len(e.relq[0].pkt) > MinPathMTU {
+		e.rechunkQueue()
+	}
+	q := e.relq[0]
+	p := e.pick(now, IPOverhead+len(q.pkt), nil, now.Sub(q.at), false)
+	if p == nil {
+		return false
+	}
+	e.popReliable()
+	e.relTurn = false
+	e.sendNew(now, p, q.pkt, pktClass{}, e.appLimited(now, p, IPOverhead+len(q.pkt)))
+	return true
+}
+
+// resendPath picks the path for the re-send sp, or nil. A reliable re-send
+// bigger than reliableFit is re-chunked first (rtx is served in order: one
+// that no path takes holds every re-send behind it).
+func (e *Engine) resendPath(now time.Time, sp *sentPacket) *path {
+	if IPOverhead+len(sp.pkt) > MinPathMTU && IsReliable(sp.pkt) {
+		e.rechunkResend(now, sp)
+	}
+	return e.pick(now, IPOverhead+len(sp.pkt), sp.path, 0, false)
+}
+
 // popReliable takes the head of the reliable queue.
 func (e *Engine) popReliable() queued {
 	q := e.relq[0]
@@ -80,10 +115,10 @@ func (e *Engine) popReliable() queued {
 }
 
 // queuedSizes returns the outer sizes of the first two packets waiting to
-// be sent (IP queue first, then the reliable queue); 0 for a missing one.
+// be sent (IP queue first, then the reliable queues); 0 for a missing one.
 func (e *Engine) queuedSizes() (first, second int) {
 	n := 0
-	for _, q := range [][]queued{e.queue, e.relq} {
+	for _, q := range [][]queued{e.queue, e.relq, e.relctl} {
 		for _, x := range q {
 			if n == 0 {
 				first = IPOverhead + len(x.pkt)

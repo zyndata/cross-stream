@@ -21,6 +21,11 @@ import (
 // that while no path is ALIVE.
 const EndpointFallbackAfter = 5 * time.Second
 
+// relayReprobeDelay: a relay told to use another server endpoint learns its
+// path MTU again this long after the ENDPOINT message, once it has switched;
+// probes it forwarded before over the old TCP/WSS connection would all pass.
+const relayReprobeDelay = time.Second
+
 // priority ranks: a relay's max_priority can only lower the owner's choice.
 var prioRank = map[string]int{"": 0, control.PriorityNormal: 0, control.PrioritySecondary: 1, control.PriorityBackup: 2}
 
@@ -119,7 +124,8 @@ func (d *Daemon) SetPath(idOrName string, p PathParams) (pairing.Relay, error) {
 	return rec, nil
 }
 
-// tickLoop runs once a second: endpoint fallback and tunnel MTU.
+// tickLoop runs once a second: endpoint fallback, the endpoint names'
+// re-check and tunnel MTU.
 func (d *Daemon) tickLoop(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -135,6 +141,7 @@ func (d *Daemon) tickLoop(ctx context.Context) {
 			}
 			rep := c.Report()
 			d.endpointFallback(now, rep.Bond)
+			d.reresolve(ctx, now, rep.Bond)
 			if !rep.Up {
 				continue
 			}
@@ -162,8 +169,9 @@ func (d *Daemon) applyMTU(ctx context.Context, old, mtu int) int {
 	return mtu
 }
 
-// sendEndpoint tells a relay its (new) server endpoint and marks its path as
-// a stream path or not in the bond engine. rc.ep is read under d.mu.
+// sendEndpoint tells a relay its (new) server endpoint, marks its path as a
+// stream path or not in the bond engine and has its MTU learned again (the
+// new transport or route may carry less). rc.ep is read under d.mu.
 func (d *Daemon) sendEndpoint(rc *relayPath) {
 	d.mu.Lock()
 	ep := rc.ep
@@ -171,6 +179,7 @@ func (d *Daemon) sendEndpoint(rc *relayPath) {
 	d.log.Info("relay server endpoint", "relay", rc.rec.ID, "endpoint", ep)
 	if c := d.client.Load(); c != nil {
 		c.SetPathStream(rc.rec.PathID, rc.Stream())
+		c.ReprobePathMTU(rc.rec.PathID, relayReprobeDelay)
 	}
 	if err := rc.ctl.Send(&control.Endpoint{ServerEP: ep, TCPConns: rc.tcpConns()}); err != nil {
 		d.log.Debug("send endpoint", "relay", rc.rec.ID, "err", err)

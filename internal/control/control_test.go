@@ -41,6 +41,7 @@ func TestMessageRoundTrip(t *testing.T) {
 		&Endpoint{ServerEP: "tcp://1.2.3.4:443"},
 		&Endpoint{ServerEP: "tcp://1.2.3.4:443", TCPConns: 4},
 		&Stats{Battery: 50, TCPConns: 2, TCPRetrans: 7, TCPSent: 900},
+		&Stats{Battery: 60, Dropped: 3, SendErrorsUp: 12, SendErrorsDown: 1},
 		&Mode{Mode: ModeBonded},
 		&Mode{Mode: ModeDirect, Proxy: true, ProxyToken: proxyTok},
 		&LimitsUpdate{Limits: Limits{CapMB: 100, CapPeriod: PeriodDay}},
@@ -61,6 +62,43 @@ func TestMessageRoundTrip(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, m) {
 				t.Fatalf("got %#v, want %#v", got, m)
+			}
+		})
+	}
+}
+
+// TestStatsSendErrorsOptional: the relay's send-error counters are optional
+// JSON. Without failures a stats message encodes as before, and a hub
+// decodes a stats message with fields it does not know (an older hub reading
+// send_errors_*, or this hub reading a newer relay's field).
+func TestStatsSendErrorsOptional(t *testing.T) {
+	tests := []struct {
+		name    string
+		m       *Stats
+		want    string // in the encoding
+		notWant string // not in the encoding
+	}{
+		{"no failures: fields left out", &Stats{Battery: 90, Dropped: 2}, `"dropped":2`, `send_errors`},
+		{"failures up", &Stats{Battery: 90, SendErrorsUp: 7}, `"send_errors_up":7`, `send_errors_down`},
+		{"failures down", &Stats{Battery: 90, SendErrorsDown: 4}, `"send_errors_down":4`, `send_errors_up`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := Marshal(tc.m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(b), tc.want) || strings.Contains(string(b), tc.notWant) {
+				t.Fatalf("encoding %s: want %q, not %q", b, tc.want, tc.notWant)
+			}
+			// A field this build does not know is ignored, not an error.
+			newer := append(bytes.TrimSuffix(b, []byte("}")), []byte(`,"send_errors_future":5}`)...)
+			got, err := Unmarshal(newer)
+			if err != nil {
+				t.Fatalf("%s: %v", newer, err)
+			}
+			if !reflect.DeepEqual(got, tc.m) {
+				t.Fatalf("got %#v, want %#v", got, tc.m)
 			}
 		})
 	}

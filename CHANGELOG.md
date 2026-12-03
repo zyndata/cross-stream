@@ -3,6 +3,63 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.12.0] - 2026-12-03
+
+### Added
+
+- **hub:** Tell when a local link is on the server's own network
+- **session:** Count packets refused as too old apart from auth failures
+
+### Fixed
+
+- **hub:** A USB tether stays one link across plug-ins
+- **hub:** Check Close errors in the STUN check (errcheck)
+- **bond:** An unprobed path carries only MinPathMTU datagrams
+- **bond:** MinPathMTU 1224 for Android 464XLAT, probe the floor
+- **bond:** A reliable head without a path no longer stops the IP queue
+- **bond:** Drop a queued IP packet no live path can carry at once
+- **bond,hub,session:** Learn a path's MTU again after it moves
+- **bond:** Late PONGs of a DEAD path update its RTT
+- **bond:** Fast-probe a path right after the engine kills it
+- **bond:** Copy ACKs to a second ALIVE normal path
+- **bond:** Queue limit counts only paths that take packets
+- **session:** Roam a path on its own newest packet, not the session's
+- **hub:** Remove a leaving path before sending its PATH_GONE
+- **crypto:** Replay window 65536 counters so stream backlogs are not dropped
+- **transport:** 4 MiB buffers on tunnel UDP sockets
+- **transport:** One read buffer per stream connection, exact-size copies
+- **transport:** End a connection set with no connections unless a dial runs
+- **hub:** Do not grow the handshake backoff without an uplink; wake it on a new path
+- **hub:** Do not count time asleep as tunnel silence in the mode machine
+- **hub:** Apply the TTL 65 rule before a tether's path starts
+- **hub:** Redial a local path when its interface address changes
+- **hub:** Endpoint fallback keeps a path that is collecting PONGs
+- **hub:** UDP retry runs with a single path or a sleeping backup and keeps its time
+- **hub:** Look the server endpoint names up again while no path works
+- **hub:** Relays redial when the hub cannot look the server name up
+- **hub:** The PONG-streak hold of the endpoint fallback has a limit
+- **hub:** UDP backoff kept until UDP held 10 min after a try
+- **hub:** UDP try next to paths that stay DEAD
+- **hub:** One UDP try at a time when tries fall due on the same tick
+- **pep:** Grow each stream's receive window with the bytes read
+- **direct:** Keep a finished TCP flow until the client's last ACK
+- **direct:** Reset the client when a flow's remote side fails
+- **direct:** End DNS proxy flows once every query is answered
+- **relay:** TCP_USER_TIMEOUT on the control socket to the hub
+- **relay:** Count and log packets the phone fails to send
+- Review follow-ups after merging the 2026-12-03 fixes
+- **bond:** Re-chunk reliable payloads that fit no path
+- **bond:** Priority lane for PEP control payloads
+- **server:** Answer downlink packets above the hub's tunnel MTU
+- **xs-ctl:** Sessions table shows the refused-packet counters
+- **hub:** Status and xs-hubctl paths show refused packets
+- **mobile:** Phone core Stats JSON carries the send error counters
+- **bond:** Copy ACKs to the best ALIVE normal path, not the second ranked
+- **hub:** Send the next handshake INIT on a path added during the wait
+- Second-wave review follow-ups (ICMP limit, RESET order)
+- **hub:** Local link joined/left events follow what the link carries
+- **hub:** Local link events judge one connection; drops count as failovers only after joined
+
 ## [0.11.2] - 2026-11-27
 
 ### Added

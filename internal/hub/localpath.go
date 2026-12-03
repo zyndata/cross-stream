@@ -46,6 +46,7 @@ type localPath struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	stopWhy atomic.Pointer[string] // why the manager stopped it (event reason)
+	ev      linkEvents             // relay_joined / relay_left (localevents.go)
 
 	// manager (uplinkTick) only
 	usedTx, usedRx uint64    // tx/rx already counted in the usage history

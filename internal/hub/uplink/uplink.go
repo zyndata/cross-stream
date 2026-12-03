@@ -35,11 +35,23 @@ type Iface struct {
 	Addr    netip.Prefix
 	Gateway netip.Addr // invalid for point-to-point links
 	Metric  int
+	// Device is a stable id of the USB device behind the interface
+	// ("<idVendor>:<serial>" on Linux, the adapter GUID on Windows), "" if
+	// unknown. Android picks a new random MAC every time tethering starts.
+	Device string
 }
 
-// Key identifies a link across plug-ins: its MAC, or its interface name for
-// interfaces without one.
+// Key identifies a link across plug-ins: the USB device of a USB tether,
+// else its MAC, else its interface name.
 func (i Iface) Key() string {
+	if i.Kind == KindUSB && i.Device != "" {
+		return "usb:" + i.Device
+	}
+	return i.legacyKey()
+}
+
+// legacyKey is the key used before USB tethers were keyed by device.
+func (i Iface) legacyKey() string {
 	if i.MAC != "" {
 		return i.MAC
 	}

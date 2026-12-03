@@ -1,12 +1,16 @@
 package crypto
 
 // ReplayWindowSize is how far behind the highest seen counter a packet may
-// arrive and still be accepted. Multipath bonding reorders heavily.
-const ReplayWindowSize = 8192
+// arrive and still be accepted. Multipath bonding reorders heavily, and all
+// paths share one counter: a TCP/WSS path that stalls on a retransmission
+// delivers its backlog seconds late while the other paths move the counter
+// on. 65536 covers about 7 s at 100 Mb/s of 1400-byte packets (8192 was
+// under 1 s). Every counter is still accepted at most once.
+const ReplayWindowSize = 65536
 
 const (
 	blockBits  = 64
-	ringBlocks = 256 // ring of 16384 bits; > ReplayWindowSize/blockBits + 1, no aliasing
+	ringBlocks = 2048 // ring of 131072 bits (16 KiB); > ReplayWindowSize/blockBits + 1, no aliasing
 )
 
 // ReplayWindow is a sliding bitmap of received counters. It accepts
@@ -30,6 +34,13 @@ func (w *ReplayWindow) Check(counter uint64) bool {
 		return false
 	}
 	return w.ring[(counter/blockBits)%ringBlocks]&(1<<(counter%blockBits)) == 0
+}
+
+// TooOld reports whether counter is below the window: Check rejects it
+// whatever the bitmap holds (a packet that came too late, or a replay of
+// one), so such rejects can be counted apart from authentication failures.
+func (w *ReplayWindow) TooOld(counter uint64) bool {
+	return counter <= w.last && w.last-counter >= ReplayWindowSize
 }
 
 // Newer reports whether counter is above every counter accepted so far.

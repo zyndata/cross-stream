@@ -73,3 +73,53 @@ func TestModeCarries(t *testing.T) {
 		}
 	}
 }
+
+// TestModeWake: time asleep is not silence. Before the fix the first tick
+// after a suspend saw Silence = the sleep length and BONDED went to DIRECT
+// at once, so the post-wake handshake retried only every ProbeEvery (30 s).
+func TestModeWake(t *testing.T) {
+	const long, sleep = time.Hour, 5 * time.Minute
+	type step struct {
+		at      time.Duration // since start
+		woke    bool
+		session bool
+		silence time.Duration
+		want    Mode
+	}
+	tests := []struct {
+		name   string
+		direct bool
+		steps  []step
+	}{
+		{"bonded holds BondedLoss after a wake", true, []step{
+			{0, false, true, 0, ModeBonded}, {sleep, true, true, sleep, ModeBonded},
+			{sleep + 9*time.Second, false, true, sleep + 9*time.Second, ModeBonded},
+			{sleep + BondedLoss, false, true, sleep + BondedLoss, ModeDirect}}},
+		{"handshake after the wake keeps bonded", true, []step{
+			{0, false, true, 0, ModeBonded}, {sleep, true, true, sleep, ModeBonded},
+			{sleep + 2*time.Second, false, true, 0, ModeBonded},
+			{sleep + 30*time.Second, false, true, 3 * time.Second, ModeBonded}}},
+		{"bonded without direct", false, []step{
+			{0, false, true, 0, ModeBonded}, {sleep, true, true, sleep, ModeBonded},
+			{sleep + BondedLoss, false, true, sleep + BondedLoss, ModeConnecting}}},
+		{"connect timeout counts from the wake", true, []step{
+			{0, false, false, long, ModeConnecting}, {10 * time.Second, false, false, long, ModeConnecting},
+			{sleep, true, false, long, ModeConnecting},
+			{sleep + 14*time.Second, false, false, long, ModeConnecting},
+			{sleep + ConnectTimeout, false, false, long, ModeDirect}}},
+		{"a wake does not make a stale session fresh", false, []step{
+			{0, false, true, long, ModeConnecting}, {sleep, true, true, sleep, ModeConnecting}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(1_000_000, 0)
+			m := &ModeMachine{DirectEnabled: tc.direct}
+			for i, s := range tc.steps {
+				got, _ := m.Update(start.Add(s.at), ModeInputs{PathsAlive: 1, Session: s.session, Silence: s.silence, Woke: s.woke})
+				if got != s.want {
+					t.Fatalf("step %d: %s, want %s", i, got, s.want)
+				}
+			}
+		})
+	}
+}

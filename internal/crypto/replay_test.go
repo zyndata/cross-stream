@@ -16,8 +16,16 @@ func TestReplayWindowSequence(t *testing.T) {
 		{"duplicate", []uint64{5, 6, 5, 6}, []bool{true, true, false, false}},
 		{"out of order", []uint64{10, 3, 7, 1, 3}, []bool{true, true, true, true, false}},
 		{"edge of window", []uint64{ReplayWindowSize, 1, 0}, []bool{true, true, false}},
-		{"too old", []uint64{20000, 20000 - ReplayWindowSize, 20000 - ReplayWindowSize + 1}, []bool{true, false, true}},
-		{"big jump clears ring", []uint64{1, 100000, 1, 100000 - 1, 100000}, []bool{true, true, false, true, false}},
+		{"too old", []uint64{3 * ReplayWindowSize, 2 * ReplayWindowSize, 2*ReplayWindowSize + 1}, []bool{true, false, true}},
+		// 8192 behind (the old window size): about 1 s at 80-100 Mb/s, a
+		// TCP path's backlog after one retransmission timeout.
+		{"8192 behind", []uint64{100000, 100000 - 8192, 100000 - 8193}, []bool{true, true, true}},
+		// About 5 s at 100 Mb/s of 1400-byte packets (~8900 packets/s).
+		{"5 s at 100 Mb/s", []uint64{200000, 200000 - 5*8900}, []bool{true, true}},
+		{"late then replayed", []uint64{200000, 200000 - 60000, 200000 - 60000}, []bool{true, true, false}},
+		{"window slides past a late one", []uint64{100, 100 + ReplayWindowSize - 1, 101, 100 + ReplayWindowSize + 1, 101, 102},
+			[]bool{true, true, true, true, false, true}},
+		{"big jump clears ring", []uint64{1, 1000000, 1, 1000000 - 1, 1000000}, []bool{true, true, false, true, false}},
 		{"jump exactly ring size", []uint64{64, 64 + ringBlocks*blockBits, 64 + ringBlocks*blockBits - 1}, []bool{true, true, true}},
 		{"reserved counter", []uint64{MaxCounter + 1}, []bool{false}},
 		{"max counter", []uint64{MaxCounter, MaxCounter, MaxCounter - 1}, []bool{true, false, true}},
@@ -31,6 +39,14 @@ func TestReplayWindowSequence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The ring must hold the whole window plus the partly used block at each
+// end, or a counter would alias one still inside the window.
+func TestReplayWindowRingCoversWindow(t *testing.T) {
+	if ringBlocks*blockBits < ReplayWindowSize+2*blockBits {
+		t.Fatalf("ring of %d bits for a window of %d", ringBlocks*blockBits, ReplayWindowSize)
 	}
 }
 
@@ -73,6 +89,37 @@ func TestReplayWindowModel(t *testing.T) {
 				highest = n
 			}
 		}
+	}
+}
+
+func TestReplayWindowTooOld(t *testing.T) {
+	const top = 3 * ReplayWindowSize
+	tests := []struct {
+		name    string
+		counter uint64
+		want    bool
+	}{
+		{"newer", top + 1, false},
+		{"highest (duplicate)", top, false},
+		{"inside the window", top - ReplayWindowSize + 1, false},
+		{"8192 behind", top - 8192, false},
+		{"edge of the window", top - ReplayWindowSize, true},
+		{"far behind", 0, true},
+		{"reserved counter", MaxCounter + 1, false},
+	}
+	var w ReplayWindow
+	w.Update(top)
+	for _, tt := range tests {
+		if got := w.TooOld(tt.counter); got != tt.want {
+			t.Errorf("%s: TooOld(%d) = %v, want %v", tt.name, tt.counter, got, tt.want)
+		}
+		if w.TooOld(tt.counter) && w.Check(tt.counter) {
+			t.Errorf("%s: too old but accepted", tt.name)
+		}
+	}
+	var empty ReplayWindow
+	if empty.TooOld(0) {
+		t.Error("empty window: counter 0 too old")
 	}
 }
 

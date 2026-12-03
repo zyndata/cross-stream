@@ -27,6 +27,7 @@ import (
 	"github.com/zyndata/cross-stream/internal/hub/usage"
 	"github.com/zyndata/cross-stream/internal/ipc"
 	"github.com/zyndata/cross-stream/internal/pairing"
+	"github.com/zyndata/cross-stream/internal/transport"
 	"github.com/zyndata/cross-stream/internal/tun"
 	"github.com/zyndata/cross-stream/internal/wire"
 )
@@ -89,13 +90,18 @@ type DaemonConfig struct {
 	ModemInfo     func(ctx context.Context) map[string]uplink.Modem
 	// CaptiveURL is the captive portal probe of local uplinks (default
 	// uplink.DefaultProbeURL; "off" = no probes). ProbeCaptive and
-	// PortalRoute replace the probe and the portal host route (tests).
+	// PortalRoute replace the probe and the portal host route (tests);
+	// PublicIP replaces the STUN check of a link's public IP (hairpin.go).
 	CaptiveURL   string
 	ProbeCaptive func(ctx context.Context, iface string) uplink.Probe
+	PublicIP     func(ctx context.Context, iface string) (netip.Addr, error)
 	PortalRoute  func(ctx context.Context, r netcfg.HostRoute, add bool) error
 	// TCPConns > 0 fixes the number of TCP connections of every tcp:// path
 	// (hidden test override, xs-hubd -tcp-conns); 0 = connPolicy decides.
 	TCPConns int
+	// LookupIP replaces the system resolver of the server endpoint names'
+	// re-check while no path works (reresolve.go; tests).
+	LookupIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
 	enrollAttempts int // tests: INITs an Enroll call sends (0 = EnrollAttempts)
 }
@@ -193,6 +199,8 @@ type Daemon struct {
 	pepRules atomic.Pointer[pepRules] // parsed Settings.PEPExclude
 	testMu   sync.Mutex               // one speed test at a time
 	gone     map[string]goneInfo
+
+	rr epResolver // server endpoint names looked up again while no path works (reresolve.go)
 }
 
 // NewDaemon loads keys and the registry and binds the LAN sockets.
@@ -344,6 +352,7 @@ func (d *Daemon) open() error {
 		return fmt.Errorf("data listen: %w", err)
 	}
 	d.data = pc.(*net.UDPConn)
+	transport.TuneUDP(d.data)
 	d.cfg.CtlPort = d.ctlLn.Addr().(*net.TCPAddr).Port
 	d.cfg.DataPort = d.data.LocalAddr().(*net.UDPAddr).Port
 	name, _ := os.Hostname()

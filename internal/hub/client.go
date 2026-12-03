@@ -18,6 +18,7 @@ import (
 	"github.com/zyndata/cross-stream/internal/hub/netcfg"
 	"github.com/zyndata/cross-stream/internal/pep"
 	"github.com/zyndata/cross-stream/internal/session"
+	"github.com/zyndata/cross-stream/internal/transport"
 	"github.com/zyndata/cross-stream/internal/tun"
 	"github.com/zyndata/cross-stream/internal/wire"
 )
@@ -71,6 +72,7 @@ type Client struct {
 	once        sync.Once
 	resps       chan respMsg
 	closed      chan uint8
+	kick        chan struct{} // a path was added or the probe interval changed (handshake wait)
 	sess        atomic.Pointer[session.Session]
 	pep         atomic.Pointer[pep.Session] // nil: the server does not accept PEP streams
 	stopping    atomic.Bool
@@ -81,6 +83,7 @@ type Client struct {
 	paths map[uint8]*clientPath // relay paths (daemon mode), kept across sessions
 	used  map[uint8]uint64      // bytes counted against each path's cap
 	obs   map[uint8]netip.AddrPort
+	added []uint8 // paths AddPath added since the handshake last looked
 }
 
 type respMsg struct {
@@ -97,6 +100,7 @@ func (c *Client) init() {
 		}
 		c.resps = make(chan respMsg, 4)
 		c.closed = make(chan uint8, 1)
+		c.kick = make(chan struct{}, 1)
 		c.paths = make(map[uint8]*clientPath)
 		c.used = make(map[uint8]uint64)
 		c.obs = make(map[uint8]netip.AddrPort)
@@ -154,8 +158,12 @@ func (c *Client) LastRecv() time.Time {
 }
 
 // SetProbeEvery makes handshake attempts at least d apart (DIRECT mode
-// probes the server); 0 restores the normal backoff.
-func (c *Client) SetProbeEvery(d time.Duration) { c.probe.Store(int64(d)) }
+// probes the server); 0 restores the normal backoff, and a pending
+// handshake wait that is now due retries at once.
+func (c *Client) SetProbeEvery(d time.Duration) {
+	c.probe.Store(int64(d))
+	c.wake()
+}
 
 // SendIP sends one IP packet from the TUN through the session (ExternalTUN).
 func (c *Client) SendIP(pkt []byte) {
@@ -214,61 +222,6 @@ func (c *Client) Run(ctx context.Context) error {
 			return err
 		}
 	}
-}
-
-// handshake sends INITs with backoff until a valid RESP arrives (attempts 0 =
-// no limit). Each attempt goes to the next endpoint (Conn) or the current
-// uplink; with no uplink available the attempt is only waited out.
-func (c *Client) handshake(ctx context.Context, attempts int) (session.RespPayload, crypto.Keys, respMsg, error) {
-	init := session.InitPayload{V: session.ProtocolVersion, SW: c.Version, HubName: c.Name, Paths: []int{0}}
-	if c.Token != nil {
-		s := c.Token.String()
-		init.EnrollToken = &s
-	}
-	d := &session.Dialer{Local: c.Key, Server: c.ServerKey, Payload: init}
-	for attempts == 0 || d.Attempts() < attempts {
-		pid, via, ok := c.uplink()
-		init.Paths = []int{int(pid)}
-		d.Payload = init
-		pkt, err := d.Begin(pid)
-		if err != nil {
-			return session.RespPayload{}, crypto.Keys{}, respMsg{}, err
-		}
-		var to netip.AddrPort
-		if len(c.Endpoints) > 0 {
-			to = c.Endpoints[(d.Attempts()-1)%len(c.Endpoints)]
-		}
-		if !ok {
-			c.Log.Debug("no uplink for the handshake yet")
-		} else if _, err := via.WriteToUDPAddrPort(pkt, to); err != nil {
-			c.Log.Warn("send handshake", "to", to, "path", pid, "err", err)
-		}
-		wait := d.Wait()
-		if p := time.Duration(c.probe.Load()); p > wait {
-			wait = p
-		}
-		timer := time.NewTimer(wait)
-	wait:
-		for {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return session.RespPayload{}, crypto.Keys{}, respMsg{}, ctx.Err()
-			case <-timer.C:
-				break wait
-			case r := <-c.resps:
-				resp, keys, err := d.Finish(r.h, r.msg)
-				if err != nil {
-					c.Log.Debug("handshake response ignored", "err", err)
-					continue
-				}
-				timer.Stop()
-				return resp, keys, r, nil
-			}
-		}
-		c.Log.Info("no handshake response, retrying", "to", to, "path", pid, "attempt", d.Attempts())
-	}
-	return session.RespPayload{}, crypto.Keys{}, respMsg{}, ErrNoResponse
 }
 
 // install starts a new session or rekeys the current one, records the path
@@ -510,5 +463,6 @@ func ListenUDP(via string) (*net.UDPConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen udp: %w", err)
 	}
+	transport.TuneUDP(pc.(*net.UDPConn))
 	return pc.(*net.UDPConn), nil
 }

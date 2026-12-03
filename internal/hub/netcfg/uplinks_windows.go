@@ -28,6 +28,7 @@ type adapter struct {
 	IfType, Metric    uint32
 	Up                bool
 	MAC               net.HardwareAddr
+	GUID              string // adapter name "{…}": one per device instance
 	Addr              netip.Prefix
 	Gateway           netip.Addr
 }
@@ -61,7 +62,7 @@ func uplinkOf(a adapter, exclude []string) (uplink.Iface, bool) {
 		return uplink.Iface{}, false
 	}
 	return uplink.Iface{Name: a.Name, MAC: a.MAC.String(), Kind: kindOf(a), Driver: a.Description,
-		Addr: a.Addr, Gateway: a.Gateway, Metric: int(a.Metric)}, true
+		Device: a.GUID, Addr: a.Addr, Gateway: a.Gateway, Metric: int(a.Metric)}, true
 }
 
 // kindOf classifies an adapter by interface type and driver description.
@@ -106,7 +107,8 @@ func adapters() ([]adapter, error) {
 	for aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); aa != nil; aa = aa.Next {
 		a := adapter{Name: windows.UTF16PtrToString(aa.FriendlyName), Description: windows.UTF16PtrToString(aa.Description),
 			IfType: aa.IfType, Metric: aa.Ipv4Metric, Up: aa.OperStatus == windows.IfOperStatusUp,
-			MAC: net.HardwareAddr(slices.Clone(aa.PhysicalAddress[:aa.PhysicalAddressLength]))}
+			MAC:  net.HardwareAddr(slices.Clone(aa.PhysicalAddress[:aa.PhysicalAddressLength])),
+			GUID: windows.BytePtrToString(aa.AdapterName)}
 		for u := aa.FirstUnicastAddress; u != nil; u = u.Next {
 			if ip, ok := netip.AddrFromSlice(u.Address.IP()); ok && ip.Unmap().Is4() {
 				a.Addr = netip.PrefixFrom(ip.Unmap(), int(u.OnLinkPrefixLength))

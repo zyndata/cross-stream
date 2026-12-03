@@ -10,7 +10,7 @@ self-hosted, end-to-end encrypted, shared as a Wi-Fi hotspot.**
 ![Platforms](https://img.shields.io/badge/hub-Linux%20%7C%20Windows-informational)
 ![Relay](https://img.shields.io/badge/relay-Android%2010%2B-green)
 
-> **Status:** beta — latest release `v0.11.2`. The field test (real carriers, a day
+> **Status:** beta — latest release `v0.12.0`. The field test (real carriers, a day
 > away from home) is still in progress; `v1.0.0` follows it. Everything below works and is
 > tested in the Docker test environment, and most of it on real phones and laptops —
 > see [Status and limitations](#status-and-limitations) for what is not yet tried on hardware.
@@ -435,12 +435,13 @@ Galaxy S23-series phones on LTE/5G plus the laptop's SIM modem; server on Ubuntu
 with Docker and as a Home Assistant app (amd64). Example measurements at home (one phone + one
 LTE modem, server behind 100 Mb/s upload): 27 Mb/s bonded without and 72 Mb/s with the TCP
 accelerator; plain TCP to the server bonded 2.4–2.6× the best single link; upload (one TCP
-transfer from the hub laptop, `v0.11.1`) 61–63 Mb/s bonded, about 44 of it on the phone. Your results depend
-on coverage and carriers.
+transfer from the hub laptop, `v0.11.1`) 61–63 Mb/s bonded, about 44 of it on the phone; a phone on
+USB tethering stays one link across replugs and, on a 464XLAT (IPv6-only) mobile network, learns
+its smaller packet size within a second (`v0.12.0`). Your results depend on coverage and carriers.
 
 **Tested only in the Docker test environment so far:** DIRECT fallback with real phones,
 the TCP/WebSocket transport fallback (and its several TCP connections per link), bypass list, port forwarding, usage history and
-notifications on a real hub, local links other than the SIM modem and USB tethering on Windows, automatic hotspot channel,
+notifications on a real hub (a local link's *connected* / *disconnected* was checked on the Linux hub), local links other than the SIM modem and USB tethering on Windows, automatic hotspot channel,
 login-page (captive portal) detection on local links, the Firefox / Private Relay DNS answers.
 **Tested on a Linux hub laptop (Dell, one phone + SIM modem):** the laptop's own traffic through
 CrossStream (IPv6 on a link with global IPv6 not yet tried).
@@ -460,6 +461,7 @@ servers. Languages: English and Polish only (relay app, hub app and web panel).
 | Phones connect, no internet (Docker on Linux) | `sudo iptables -L FORWARD -n \| head -1` must say `policy ACCEPT` — see the pitfall in [deploy/server/README.md](deploy/server/README.md). |
 | Hotspot doesn't start (Linux) | `rfkill unblock wifi`; a card without AP mode needs another (USB) Wi-Fi card; set your country (`xs-hubctl hotspot -country PL`) for 5 GHz. |
 | Phone can't join the hub's Wi-Fi | Close screen-filter / night-mode apps (they block Android's Wi-Fi dialog) and retry. After changing the hotspot name or password, pair again. |
+| Local link shows *Same network as the server* | The link goes out to the internet from the server's own public IP (a phone on USB that is still on your home Wi-Fi, or the laptop on the server's LAN) and your router has no hairpin NAT. Turn Wi-Fi off on the phone so it tethers mobile data, or use another network; the link connects by itself after that. |
 | Local link shows *Login required* | Tap *Log in* (or `xs-hubctl uplinks captive <link> -open`) and log in. If the page does not open, log in on the phone itself or stop the hub for a moment. |
 | Relaying stops on Samsung / Xiaomi | Battery settings → allow background activity for CrossStream. |
 | Slow downloads | Turn on the TCP accelerator; check each phone with the speed test; phones on the same cell share it; a home server caps downloads at its upload speed. |
@@ -487,6 +489,32 @@ Layout: [docs/repo-structure.md](docs/repo-structure.md). Test environment:
 ## Changelog
 
 Highlights of each release, newest first. Every change: [CHANGELOG.md](CHANGELOG.md).
+
+### v0.12.0 — 2026-12-03
+
+- USB tethering: a phone stays one link when you plug it in again (Android picks a new network
+  address each time), and a local link that goes out through the server's own network shows
+  *Same network as the server* instead of looping between "no path" and "connecting".
+- Phones on IPv6-only mobile networks (464XLAT): a link learns its packet size within a second
+  and measures it again after it moves (for example from TCP back to UDP). Before, it could keep
+  a size the network drops: a USB-tethered phone then made the bonded upload slower than the
+  phone alone.
+- Faster connect and recovery: the hub connects as soon as a link appears and right after the
+  laptop wakes; a link that died is probed again at once (longest stall in the failover test
+  0.4 → 0.2 s); a link moved to TCP tries UDP again after 30 s while another link carries the
+  traffic; while nothing works the hub looks the server's DNS name up again, so a changed home
+  address is picked up without a restart.
+- TCP accelerator: new connections and window updates no longer wait behind a running
+  download, and a connection's buffer starts small and grows with what it reads (less memory
+  with many connections).
+- Server: a packet too big for every link of a hub gets an ICMP "fragmentation needed" back (or
+  is split) instead of being lost without a trace.
+- Desktop notifications: a local link shows *connected* only once it carries data, so a link
+  that keeps failing no longer pops up *connected* / *disconnected* every few minutes.
+- Diagnostics: `xs-ctl sessions` column `TOO OLD/REJECTED`, and `xs-hubctl paths` columns
+  `relay_send_err_up`, `relay_send_err_down`, `rx_too_old`, `rx_rejected`.
+- **Upgrade:** no special order (protocol compatible). Update the server (Home Assistant:
+  *Update*), the hub and the relay app to get every fix.
 
 ### v0.11.2 — 2026-11-27
 
@@ -545,26 +573,6 @@ Highlights of each release, newest first. Every change: [CHANGELOG.md](CHANGELOG
   sharing is on.
 - Web panel in Home Assistant: the *Kopiuj* button for an enrollment code now works inside the sidebar.
 - **Upgrade:** no special order — `v0.9.0` and `v0.10.0` hubs, servers and phones work together.
-
-### v0.9.0 — 2026-11-22
-
-First public release (beta).
-
-- Bonds the mobile data of several Android phones (plus the laptop's own SIM modem, USB
-  tethering or Ethernet) into one encrypted tunnel, shared as a Wi-Fi hotspot by a Linux or
-  Windows 11 hub.
-- Server as a Docker image or a Home Assistant app (amd64 / aarch64), with a web panel,
-  enrollment codes and a configurable tunnel port.
-- Max-throughput and min-latency modes, TCP accelerator, failover under 1 s, DIRECT fallback
-  when the server is down.
-- Carriers that block UDP: relays fall back to TCP (several connections per link) or
-  WebSocket-over-TLS by themselves.
-- Per-link priority, rate and data limits; bypass list, port forwarding, speed test, usage
-  statistics, captive-portal login for local links.
-- The relay app, the hub app and `xs-hubctl update` find new releases by themselves.
-- **Upgrade:** a hub or phone running a pre-release test build: install this release over
-  it. A debug build of the relay app must be uninstalled first (different signature), which
-  forgets its paired hubs.
 
 ## License
 

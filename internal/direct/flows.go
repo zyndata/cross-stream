@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"time"
+
+	"github.com/zyndata/cross-stream/internal/dns"
 )
 
 // IP protocol numbers of proxied flows.
@@ -34,6 +36,9 @@ type flow struct {
 	udp   udpWriter
 	// intercepted: claimed by Config.Intercept (PEP), not a DIRECT flow
 	intercepted bool
+	// dns follows a UDP flow to port 53 (guarded by Stack.mu): it ends
+	// once every query is answered, not after UDPIdle.
+	dns *dns.Exchanges
 }
 
 // ParseKey returns the flow key of an IPv4 TCP or UDP packet. Fragments
@@ -147,6 +152,9 @@ func (s *Stack) add(k FlowKey) (*flow, bool) {
 		s.nextID++
 		f.id = s.nextID
 		s.byID[f.id] = f
+		if k.Dst.Port() == dns.Port {
+			f.dns = new(dns.Exchanges)
+		}
 	}
 	s.flows[k] = f
 	s.perRelay[r.ID]++

@@ -283,10 +283,22 @@ type statsJSON struct {
 	BytesDown  uint64 `json:"bytes_down"`
 	PeriodUsed uint64 `json:"period_used"`
 	Dropped    uint64 `json:"dropped"`
-	ProxyFlows int    `json:"proxy_flows"`
-	WiFi       bool   `json:"wifi"`
-	Cellular   bool   `json:"cellular"`
-	LastError  string `json:"last_error,omitempty"`
+	// Packets the phone failed to send (refused by the kernel or a full
+	// stream queue) to the server over cellular / to the hub over Wi-Fi
+	// since the relay started; not part of Dropped.
+	SendErrorsUp   uint64 `json:"send_errors_up"`
+	SendErrorsDown uint64 `json:"send_errors_down"`
+	ProxyFlows     int    `json:"proxy_flows"`
+	WiFi           bool   `json:"wifi"`
+	Cellular       bool   `json:"cellular"`
+	LastError      string `json:"last_error,omitempty"`
+}
+
+// setRelay copies the running relay's counters.
+func (s *statsJSON) setRelay(st relay.Stats) {
+	s.Connected, s.RelayID, s.PathID = st.Connected, st.RelayID, st.PathID
+	s.BytesUp, s.BytesDown, s.PeriodUsed, s.Dropped, s.ProxyFlows = st.BytesUp, st.BytesDown, st.PeriodUsed, st.Dropped, st.ProxyFlows
+	s.SendErrorsUp, s.SendErrorsDown = st.SendErrUp, st.SendErrDown
 }
 
 // Stats returns the relay state as JSON (see statsJSON).
@@ -297,9 +309,7 @@ func (c *Core) Stats() string {
 	s := statsJSON{Running: r != nil, Hub: hub, LastError: lastErr,
 		WiFi: c.binder.Handle(relay.NetWiFi) != 0, Cellular: c.binder.Handle(relay.NetCellular) != 0}
 	if r != nil {
-		st := r.Stats()
-		s.Connected, s.RelayID, s.PathID = st.Connected, st.RelayID, st.PathID
-		s.BytesUp, s.BytesDown, s.PeriodUsed, s.Dropped, s.ProxyFlows = st.BytesUp, st.BytesDown, st.PeriodUsed, st.Dropped, st.ProxyFlows
+		s.setRelay(r.Stats())
 	}
 	b, _ := json.Marshal(s) // plain struct: cannot fail
 	return string(b)

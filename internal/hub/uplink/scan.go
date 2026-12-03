@@ -47,7 +47,7 @@ func (r SysRoot) scan(exclude []string, list func() ([]net.Interface, error),
 		}
 		driver := r.driver(i.Name)
 		out = append(out, Iface{Name: i.Name, MAC: i.HardwareAddr.String(), Kind: Classify(i.Name, driver, r.devtype(i.Name)),
-			Driver: driver, Addr: pfx, Gateway: rt.Gateway, Metric: rt.Metric})
+			Driver: driver, Addr: pfx, Gateway: rt.Gateway, Metric: rt.Metric, Device: r.usbDevice(i.Name)})
 	}
 	return out, nil
 }
@@ -88,4 +88,24 @@ func (r SysRoot) devtype(name string) string {
 		}
 	}
 	return ""
+}
+
+// usbDevice is "<idVendor>:<serial>" of the USB device an interface belongs
+// to ("" if it is not on USB or has no serial). The product id is left out:
+// a phone changes it when ADB is switched on or off.
+func (r SysRoot) usbDevice(name string) string {
+	// device → the USB interface (…/2-2/2-2:1.0); its parent is the device.
+	dev, err := filepath.EvalSymlinks(r.path("sys", "class", "net", name, "device"))
+	if err != nil {
+		return ""
+	}
+	read := func(f string) string {
+		b, _ := os.ReadFile(filepath.Join(filepath.Dir(dev), f))
+		return strings.TrimSpace(string(b))
+	}
+	vendor, serial := read("idVendor"), read("serial")
+	if vendor == "" || serial == "" {
+		return ""
+	}
+	return vendor + ":" + serial
 }

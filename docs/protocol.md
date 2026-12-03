@@ -22,7 +22,8 @@ header = 14 bytes, used as AEAD associated data
   Hub = initiator, knows server static key from the enrollment code.
 - After handshake: two keys (hub→srv, srv→hub). Nonce = `counter` (per direction, starts at 0,
   never reused). Rekey (new handshake) every 10 min or 2^32 packets, old keys kept 30 s.
-- Replay window: 8192-entry sliding bitmap (multipath causes large reordering).
+- Replay window: 65536-entry sliding bitmap (multipath causes large reordering, and a TCP/WSS
+  path delivers its backlog seconds late after a stall: ~7 s at 100 Mb/s).
 - A handshake can be sent over any path; the response goes back on the same path.
 - Server accepts a new path (new path_id or new source addr) after a valid AEAD packet.
 
@@ -80,19 +81,23 @@ They share the IP seq space, ACKs and loss detection; the sender re-sends them w
 an attempt or age limit, the receiver hands them over at once (also after their gap
 was skipped). Repeated frames are harmless: data is placed by offset, WINDOW only
 raises, CLOSE/RESET are idempotent, a repeated OPEN for a live or recently removed id
-is ignored.
+is ignored. A payload that no path can carry any more (MTU drop) is re-chunked: its
+STREAM_DATA is split into pieces at the same offsets, so a receiver may get the pieces
+and the original copy, overlapping, in any order.
 
 PEP stream rules: the hub opens streams (ids from a random start, never 0); every
 stream starts with a 0-byte window in both directions — OPEN goes together with the
-hub's first WINDOW, OPEN_RESULT ok together with the server's. A receiver re-grants
-`read offset + 4 MB` once half its window is used, within a 256 MB cap per session.
+hub's first WINDOW, OPEN_RESULT ok together with the server's. A receiver's window
+starts at 256 KB and grows to twice the bytes read (max 4 MB); it re-grants
+`read offset + window` once half of it is used, within a 256 MB cap per session.
 Data beyond the granted window or the final offset resets the stream (code 2). A frame
 for an unknown id is answered with STREAM_RESET code 1 (never a RESET); removed ids are
 remembered 2 minutes. At most 4096 streams per hub (OPEN_RESULT refused), idle streams
 end after 2 h (code 3).
 
-MTU: tunnel MTU 1360 by default; lowered to fit the smallest probed path MTU
-(architecture.md "Path MTU"); xs-hubd clamps TCP MSS to tunnel MTU − 40.
+MTU: tunnel MTU 1360 by default; lowered to fit the smallest live path MTU, a path not
+probed yet counting as the floor (architecture.md "Path MTU"); xs-hubd clamps TCP MSS to
+tunnel MTU − 40.
 
 A DATA payload may carry several frames (e.g. ACK + PING + several small IP frames);
 senders may batch small IP packets for ≤ 1 ms up to the path MTU (aggregation).
@@ -129,16 +134,23 @@ QR is regenerated every 10 min and after each successful pairing.
 | hello | R→H | `relay_name, carrier, pair_token (first time only), limits{max_priority (normal/secondary/backup), cap_mb, cap_period (session/day/month), reset_day, used_mb (in current period), over_cap (stop/throttle), throttle_kbps, battery_min}` |
 | welcome | H→R | `relay_id, path_id, server_ep, data_port`, `tcp_conns` (phase 20, optional: TCP connections for a `tcp://` server_ep, 0 = 1, max 8) |
 | reject | H→R | `reason` (bad token, forgotten, hub full) |
-| stats | R→H every 1 s | `bytes_up, bytes_down, battery, signal_dbm, net_type (lte/nr/...), cellular_ok (VALIDATED), wifi_rssi`; phase 20, optional: `tcp_conns` (live TCP connections), `tcp_retrans`, `tcp_sent` (cumulative segments over the connection set); optional `dropped` (packets the relay dropped since it started: filters, limits, unknown sender) |
+| stats | R→H every 1 s | `bytes_up, bytes_down, battery, signal_dbm, net_type (lte/nr/...), cellular_ok (VALIDATED), wifi_rssi`; phase 20, optional: `tcp_conns` (live TCP connections), `tcp_retrans`, `tcp_sent` (cumulative segments over the connection set); optional `dropped` (packets the relay dropped since it started: filters, limits, unknown sender); optional `send_errors_up`, `send_errors_down` (packets the phone failed to send since it started, to the server over cellular / to the hub over Wi-Fi: refused by the kernel or a full stream queue; not part of `dropped`) |
 | leaving | R→H | `reason` (limit, battery, user, no_cellular, no_data = not validated/captive) |
 | endpoint | H→R | `server_ep` URI (switch this path to another server endpoint / transport), `tcp_conns` (phase 20, optional). The endpoint in use with another `tcp_conns` only resizes the relay's connection set; anything else (including the same endpoint again) redials |
 
 Endpoint choice: the hub orders the code's `ep` by transport (UDP, TCP, WSS; code order
 within one); a path starts on the first; if it does not work for 5 s while another path is
-ALIVE (15 s while none is and it is the only relay), the hub sends `endpoint` with the next one (then wrap). A relay
+ALIVE (15 s while none is and it is the only path), the hub sends `endpoint` with the next one (then wrap); a DEAD
+path that is collecting PONGs keeps its endpoint for up to its PONGs at 1 s each + 2 s. A relay
 that reconnects starts on the endpoint its path last worked on. A path working on a later endpoint (TCP/WSS) tries
-the first one again after 10 min while another path is ALIVE; it stays there once it worked for 15 s, else it goes
-back to the endpoint that worked after 5 s and the next try waits twice as long (at most 2 h).
+the first one again, 30 s after a fallback move while another path carried the traffic, else after 10 min. A try
+runs while another path works (ALIVE, SUSPECT or SLEEPING) or when no other path has worked for 10 min (the only
+path, or the others stay DEAD), one path at a time; a due try that cannot run keeps its time. The path stays on
+the first endpoint once it worked there for 15 s, else it goes back to the endpoint that worked after 5 s dead (also
+with no path ALIVE) and the next try waits twice as long (at most 2 h); the first endpoint failing within 10 min of
+a try counts as a failed try. While no path works the hub looks the endpoint names up again (after 30 s, 1, 2, 4,
+8 min, then every 5 min) and sends every relay `endpoint` again when the address changed or the hub cannot resolve
+the names itself (the relay redials and resolves on the phone; decisions.md 2026-12-03).
 TCP/WSS framing between relay and server: `len u16 | outer packet` (WSS: one packet per
 binary message).
 | mode | H→R | `mode: bonded/direct`, `proxy: bool` (true in DIRECT or when the bypass list is non-empty), `proxy_token` (32 B b64, when proxy) |
@@ -153,7 +165,9 @@ stream path is not an address change: no PATH_INFO), a failed connection is redi
 the others carry the path. The hub picks the number: 2, 4 while the TCP retransmission ratio
 over 10 s is ≥ 3 % (back to 2 after 30 s under 1 %).
 
-Control loss for 5 s → hub marks relay DEAD for both modes.
+Control loss for 5 s → hub marks relay DEAD for both modes. The relay gives up on the hub when
+control data stays unacknowledged for 11 s (TCP keepalive idle 5 s + 3 × 2 s; `TCP_USER_TIMEOUT`
+11 s while stats are in flight) and reconnects with backoff 1, 2, 4, 8 s.
 
 ### Data channel (UDP 51902 on hub, relay uses one Wi-Fi-bound and one cellular-bound socket)
 - Hub → relay: `[0xB1][path_id u8][outer packet]`. Relay strips 2 bytes, sends outer
@@ -172,4 +186,5 @@ Control loss for 5 s → hub marks relay DEAD for both modes.
   and sends a new token for each DIRECT episode.
 - UDP flows (incl. DNS): datagrams on the data channel with prefix
   `[0xB4][flow_id u32][ipv4 u32][port u16][payload]`; replies `[0xB5][flow_id u32][payload]`.
-  Relay closes idle UDP flows after 60 s.
+  Relay closes idle UDP flows after 60 s; a flow to port 53 that carries only DNS
+  messages closes as soon as every query has its answer (relay and hub).

@@ -95,6 +95,11 @@ type Session struct {
 	LastSeen time.Time    `json:"last_seen"`
 	Bond     BondCounters `json:"bond"`
 	Forwards []Forward    `json:"forwards"`
+	// Packets from the hub the session refused: below the replay window
+	// (too late, e.g. behind a TCP/WSS stall), or failed authentication
+	// or repeated a counter.
+	RxTooOld   uint64 `json:"rx_too_old"`
+	RxRejected uint64 `json:"rx_rejected"`
 }
 
 // BondCounters are the session-wide bonding counters (server side).

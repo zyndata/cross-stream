@@ -20,6 +20,8 @@ type pathRow struct {
 	name    string
 	b       bond.PathStats
 	dropped uint64 // relay's dropped counter (0 for local uplinks)
+	// relay's failed sends to the server / to the hub (phone-side loss)
+	sendErrUp, sendErrDown uint64
 }
 
 // pathSample is one status poll reduced to what pathsCmd prints.
@@ -31,6 +33,9 @@ type pathSample struct {
 	backlog int    // PEP bytes from local apps not sent yet
 	skipped uint64 // seqs the reorder buffer gave up on (download direction)
 	late    uint64 // of those, arrived later after all
+	// packets from the server the hub's session refused: below the replay
+	// window / failed authentication, repeated counter or too short
+	tooOld, rejected uint64
 }
 
 // sampleOf picks the bonded paths (relays and local uplinks) out of a status.
@@ -42,7 +47,7 @@ func sampleOf(at time.Time, st hub.Status) pathSample {
 		}
 		row := pathRow{name: r.Name, b: *r.Bond}
 		if r.Stats != nil {
-			row.dropped = r.Stats.Dropped
+			row.dropped, row.sendErrUp, row.sendErrDown = r.Stats.Dropped, r.Stats.SendErrorsUp, r.Stats.SendErrorsDown
 		}
 		s.rows = append(s.rows, row)
 	}
@@ -53,6 +58,7 @@ func sampleOf(at time.Time, st hub.Status) pathSample {
 	}
 	if st.Bond != nil {
 		s.queue, s.dropped, s.skipped, s.late = st.Bond.Queue, st.Bond.Dropped, st.Bond.Skipped, st.Bond.Late
+		s.tooOld, s.rejected = st.Bond.RxTooOld, st.Bond.RxRejected
 	}
 	if st.PEP != nil {
 		s.backlog = st.PEP.Backlog
@@ -62,7 +68,7 @@ func sampleOf(at time.Time, st hub.Status) pathSample {
 
 const pathsHeader = "t_s,path,name,state,cc,srtt_ms,min_rtt_ms,bdp_rtt_ms,data_rtt_ms,btlbw_mbps,pacing_mbps," +
 	"tx_mbps,rx_mbps,inflight_kb,cwnd_kb,inflight_hi_kb,app_limited,loss_pct,lost,retrans,relay_dropped," +
-	"queue,queue_dropped,pep_backlog_kb,skipped,late"
+	"queue,queue_dropped,pep_backlog_kb,skipped,late,relay_send_err_up,relay_send_err_down,rx_too_old,rx_rejected"
 
 // writeSample prints one CSV line per path of cur; counters (lost, retrans,
 // drops) are the change since prev (nil: since the path started).
@@ -81,13 +87,15 @@ func writeSample(w io.Writer, start time.Time, prev *pathSample, cur pathSample)
 	for _, r := range cur.rows {
 		o := old[r.b.ID]
 		name := strings.ReplaceAll(r.name, ",", " ")
-		_, err := fmt.Fprintf(w, "%.1f,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%t,%.1f,%d,%d,%d,%d,%d,%s,%d,%d\n",
+		_, err := fmt.Fprintf(w, "%.1f,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%t,%.1f,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%d,%d\n",
 			cur.at.Sub(start).Seconds(), r.b.ID, name, r.b.State, r.b.CC,
 			ms(r.b.SRTT), ms(r.b.MinRTT), ms(r.b.BDPRTT), ms(r.b.DataRTT),
 			mbps(r.b.BtlBw), mbps(r.b.Pacing), mbps(r.b.TxRate), mbps(r.b.RxRate),
 			kb(r.b.Inflight), kb(r.b.Cwnd), kb(r.b.InflightHi), r.b.AppLimited, 100*r.b.Loss,
 			delta(r.b.Lost, o.b.Lost), delta(r.b.Retransmit, o.b.Retransmit), delta(r.dropped, o.dropped),
-			cur.queue, delta(cur.dropped, o0.dropped), kb(cur.backlog), delta(cur.skipped, o0.skipped), delta(cur.late, o0.late))
+			cur.queue, delta(cur.dropped, o0.dropped), kb(cur.backlog), delta(cur.skipped, o0.skipped), delta(cur.late, o0.late),
+			delta(r.sendErrUp, o.sendErrUp), delta(r.sendErrDown, o.sendErrDown),
+			delta(cur.tooOld, o0.tooOld), delta(cur.rejected, o0.rejected))
 		if err != nil {
 			return err
 		}

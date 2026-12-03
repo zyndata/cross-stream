@@ -233,7 +233,8 @@ func (s *Server) Sessions(context.Context) ([]admin.Session, error) {
 	for _, hs := range s.byID {
 		st := hs.sess.Stats()
 		as := admin.Session{Hub: hs.hub.Name, TunnelIP: hs.hub.TunnelIP, RxBytes: st.RxBytes, TxBytes: st.TxBytes,
-			RxRate: hs.rx.Value(), TxRate: hs.tx.Value(), LastSeen: st.LastRecv, Forwards: adminForwards(hs.fwds)}
+			RxRate: hs.rx.Value(), TxRate: hs.tx.Value(), LastSeen: st.LastRecv, Forwards: adminForwards(hs.fwds),
+			RxTooOld: st.TooOld, RxRejected: st.Rejected}
 		addrs := make(map[uint8]string, len(st.Paths))
 		for _, p := range st.Paths {
 			addrs[p.ID] = p.Addr.String()
