@@ -3,6 +3,21 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.12.1] - 2026-12-03
+
+### Fixed
+
+- **hub:** Udev rule keeps ModemManager off the DW5811e's unused ports
+- **hub:** Pairing code always has at least 5 minutes left
+- **relay:** Request a lost hub Wi-Fi again at once
+- **relay:** No scan loop with Wi-Fi off; a re-scanned hub skips its cooldown
+- **relay:** Say "Wi-Fi is off" instead of "Looking for your hubs" in the screen and notification
+- **hub:** Show "Same network as the server" ~3 s after a link starts
+- **hub:** Same-network check 3 s after a phone tether dies, from the tunnel client, 15 s backstop
+- **bond:** Quality guard allows a path up to 140 ms above a fast best path
+- **bond:** Far relays take only the overflow, hold follows the peer's data
+- Review of the merged fixes
+
 ## [0.12.0] - 2026-12-03
 
 ### Added

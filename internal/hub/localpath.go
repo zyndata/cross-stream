@@ -52,6 +52,7 @@ type localPath struct {
 	usedTx, usedRx uint64    // tx/rx already counted in the usage history
 	badSince       time.Time // first tick the path was not alive (zero = alive)
 	failProbed     bool      // probed for a captive portal since it was last alive
+	wasAlive       bool      // ALIVE at least once since it started (hairpin.go)
 
 	epTrack // guarded by Daemon.mu
 }

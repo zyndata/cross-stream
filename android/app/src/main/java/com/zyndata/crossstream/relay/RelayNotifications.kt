@@ -54,12 +54,18 @@ class RelayNotifications(private val context: Context) {
             Phase.RELAYING -> context.getString(R.string.notif_relaying, hubName)
             Phase.CONNECTING -> context.getString(R.string.notif_connecting, hubName)
             Phase.PAUSED -> context.getString(R.string.notif_paused, pausedText(context, state.pausedReason))
-            Phase.SEARCHING, Phase.OFF -> context.getString(R.string.notif_searching)
+            Phase.SEARCHING, Phase.OFF ->
+                context.getString(if (state.waitingForWifi) R.string.notif_wifi_off else R.string.notif_searching)
+        }
+        val text = if (state.waitingForWifi) {
+            context.getString(R.string.notif_wifi_off_text)
+        } else {
+            context.getString(R.string.notif_shared, formatData(state.sessionShared))
         }
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_relay)
             .setContentTitle(title)
-            .setContentText(context.getString(R.string.notif_shared, formatData(state.sessionShared)))
+            .setContentText(text)
             .setContentIntent(open)
             .addAction(0, context.getString(R.string.stop), stop)
             .setOngoing(true)

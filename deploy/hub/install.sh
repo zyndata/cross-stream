@@ -1,9 +1,10 @@
 #!/bin/sh
 # Installs (or with --uninstall removes) the CrossStream hub on a Linux laptop:
 # binaries in /usr/local/bin, group crossstream, /var/lib/crossstream, the
-# systemd unit, /etc/default/xs-hubd and a polkit rule that lets group
-# crossstream start/stop/restart xs-hubd.service (the GUI does that). It does
-# not start the service.
+# systemd unit, /etc/default/xs-hubd, a polkit rule that lets group
+# crossstream start/stop/restart xs-hubd.service (the GUI does that) and a
+# udev rule that keeps ModemManager off the unused serial ports of a Dell
+# DW5811e modem (77-crossstream-modem.rules). It does not start the service.
 # Optional: iPhone USB tethering packages (usbmuxd, libimobiledevice-utils),
 # asked interactively; XS_IPHONE=yes|no answers without asking.
 # Usage: sudo sh deploy/hub/install.sh [--uninstall] [bin dir, default ./bin]
@@ -11,6 +12,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 rules=/etc/polkit-1/rules.d/50-crossstream.rules
+udev_rules=/etc/udev/rules.d/77-crossstream-modem.rules
 if [ "$(id -u)" -ne 0 ]; then
 	echo "run as root: sudo sh $0 $*" >&2
 	exit 1
@@ -27,8 +29,9 @@ if [ "${1:-}" = "--uninstall" ]; then
 	done
 	nft delete table ip6 crossstream_hub 2>/dev/null || true
 	nft delete table ip crossstream_hub 2>/dev/null || true
-	rm -f /etc/systemd/system/xs-hubd.service /usr/local/bin/xs-hubd /usr/local/bin/xs-hubctl "$rules"
+	rm -f /etc/systemd/system/xs-hubd.service /usr/local/bin/xs-hubd /usr/local/bin/xs-hubctl "$rules" "$udev_rules"
 	systemctl daemon-reload
+	udevadm control --reload 2>/dev/null || true
 	echo "removed xs-hubd (kept /var/lib/crossstream, /etc/default/xs-hubd and group crossstream)"
 	exit 0
 fi
@@ -58,6 +61,11 @@ if [ -d /etc/polkit-1/rules.d ]; then
 	echo "polkit: group crossstream may start/stop/restart xs-hubd.service without a password"
 else
 	echo "warning: /etc/polkit-1/rules.d missing: the GUI cannot start or stop xs-hubd (apt install polkitd)" >&2
+fi
+# Only new events see the rule: no trigger, the modem is not re-enumerated now.
+if [ -d /etc/udev/rules.d ]; then
+	install -m 0644 "$here/77-crossstream-modem.rules" "$udev_rules"
+	udevadm control --reload 2>/dev/null || true
 fi
 systemctl daemon-reload
 

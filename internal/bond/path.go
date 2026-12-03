@@ -42,11 +42,12 @@ type path struct {
 	state  State
 	stream bool // reliable transport (TCP/WSS): no fast retransmit, ETA penalty
 
-	holdUntil   time.Time // speed test: not killed for missed PONGs until then
-	guarded     bool      // RTT far above the best path: no new data
-	pongsNeeded int       // anti-flap: PONGs to come back from DEAD (0 = PongsToAlive)
-	aliveSince  time.Time // last recovery (DEAD → ALIVE after a death)
-	died        bool      // was ALIVE and died at least once
+	holdUntil    time.Time // speed test: not killed for missed PONGs until then
+	guarded      bool      // RTT far above the best path: no new data
+	overflowOnly bool      // far from the best path but not guarded: overflow tier only
+	pongsNeeded  int       // anti-flap: PONGs to come back from DEAD (0 = PongsToAlive)
+	aliveSince   time.Time // last recovery (DEAD → ALIVE after a death)
+	died         bool      // was ALIVE and died at least once
 
 	agg     []wire.Frame // small IP frames waiting to share a datagram
 	aggSize int
@@ -64,6 +65,7 @@ type path struct {
 	pings      []pingRec
 	pongStreak int
 	lastRecv   time.Time
+	lastFresh  time.Time // last data packet the reorder buffer had not seen (holdTime)
 	wokeAt     time.Time // last SLEEPING → ALIVE: silence counts from here
 	lastData   time.Time // last data sent (sleeping decision)
 

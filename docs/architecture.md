@@ -164,7 +164,9 @@ channel and why are shown), server enrollment (paste code), revoke relay, log ex
   `WifiNetworkSpecifier` (exact SSID + BSSID + PSK) for the hub's Wi-Fi. Approval is
   remembered by Android for that exact network, enabling silent auto-reconnect.
 - Auto-reconnect: when the toggle is ON, scan for saved hubs' BSSIDs, request the
-  strongest visible one; retry with backoff.
+  strongest visible one; retry with backoff. A hub Wi-Fi lost during a session is requested
+  again at once (Android does not rejoin a specifier network); the session ends after 15 s
+  without it.
 - Data limit has a period: per session / per day / per month (reset day). Over the
   limit: stop (default) or throttle to N kb/s.
 - Cellular health from `NetworkCapabilities`: not `VALIDATED` or `CAPTIVE_PORTAL`

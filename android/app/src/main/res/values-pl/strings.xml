@@ -92,6 +92,8 @@
     <string name="notif_searching">Szukam Twoich hubów…</string>
     <string name="notif_paused">Wstrzymano: %1$s</string>
     <string name="notif_shared">Udostępniono %1$s w tej sesji</string>
+    <string name="notif_wifi_off">Wi-Fi jest wyłączone</string>
+    <string name="notif_wifi_off_text">Włącz je, aby udostępniać dane</string>
     <string name="notif_stopped">Udostępnianie wyłączone: %1$s</string>
     <string name="notif_stopped_text">Włącz je ponownie w aplikacji, gdy zechcesz udostępniać.</string>
     <string name="reason_limit">osiągnięto limit danych</string>

@@ -7,6 +7,21 @@ import org.junit.Test
 
 class ModelTest {
     @Test
+    fun waitingForWifi() {
+        data class Case(val phase: Phase, val wifiOff: Boolean, val want: Boolean)
+        val cases = listOf(
+            Case(Phase.SEARCHING, true, true),
+            Case(Phase.SEARCHING, false, false),
+            // A stale flag never hides another state (a pause or a session started after it).
+            Case(Phase.PAUSED, true, false),
+            Case(Phase.CONNECTING, true, false),
+            Case(Phase.RELAYING, true, false),
+            Case(Phase.OFF, true, false),
+        )
+        for (cs in cases) assertEquals(cs.toString(), cs.want, RelayUiState(phase = cs.phase, wifiOff = cs.wifiOff).waitingForWifi)
+    }
+
+    @Test
     fun qrInfoFromCoreJson() {
         val q = QrInfo.fromJson("""{"hub":"dell","hpk":"k=","ssid":"CrossStream-dell","bssid":"02:11:22:33:44:55","psk":"pw"}""")
         assertEquals(QrInfo("dell", "k=", "CrossStream-dell", "02:11:22:33:44:55", "pw"), q)

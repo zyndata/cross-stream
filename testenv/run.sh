@@ -269,9 +269,10 @@ sc_mixed() {
 # sc_update: hub self-update (phase 18, internal/update). xs-hubctl update -apply runs
 # the real deploy/hub/install.sh and gui/packaging/install.sh from a release-shaped
 # archive, as root, like the GUI does through pkexec. The container has no systemd:
-# /etc/systemd/system and /etc/default (Debian/Ubuntu have them) are created and
-# systemctl is a stub that logs its calls. A wrong checksum and an archive for
-# another architecture must change nothing.
+# /etc/systemd/system, /etc/default and /etc/udev/rules.d (Debian/Ubuntu have them)
+# are created, systemctl and udevadm are stubs that log their calls. A wrong
+# checksum and an archive for another architecture must change nothing. Last,
+# install.sh --uninstall removes the udev rule (ip and nft stubbed too).
 sc_update() {
 	arch=$(x hub uname -m)
 	case "$arch" in x86_64) arch=amd64 other=arm64 ;; aarch64) arch=arm64 other=amd64 ;; *) fail "update: arch $arch" ;; esac
@@ -282,7 +283,7 @@ sc_update() {
 	# Release layout as deploy.yml packs it: install files, bin/, gui/. xs-hubd is a marker
 	# script (the old binary keeps running), xs-hubctl the real one.
 	x hub sh -ec "
-		mkdir -p /tmp/rel/$d/bin /tmp/rel/$d/gui /tmp/stub /etc/systemd/system /etc/default
+		mkdir -p /tmp/rel/$d/bin /tmp/rel/$d/gui /tmp/stub /tmp/stub-un /etc/systemd/system /etc/default /etc/udev/rules.d
 		cp /tmp/rel-hub/* /tmp/rel/$d/
 		cp /tmp/rel-gui/* /tmp/rel/$d/gui/
 		cp /usr/local/bin/xs-hubctl /tmp/rel/$d/bin/
@@ -293,7 +294,10 @@ sc_update() {
 		o=crossstream-hub-$v-linux-$other
 		cp -r /tmp/rel/$d /tmp/rel/\$o && tar -czf /tmp/rel/\$o.tar.gz -C /tmp/rel \$o
 		printf '#!/bin/sh\necho \"\$*\" >>/tmp/systemctl.log\n' >/tmp/stub/systemctl
-		chmod 755 /tmp/stub/systemctl
+		printf '#!/bin/sh\necho \"\$*\" >>/tmp/udevadm.log\n' >/tmp/stub/udevadm
+		printf '#!/bin/sh\nexit 0\n' >/tmp/stub-un/ip
+		cp /tmp/stub-un/ip /tmp/stub-un/nft
+		chmod 755 /tmp/stub/* /tmp/stub-un/*
 	" || fail "update: build the release archive"
 	sum=$(x hub sh -c "sha256sum /tmp/rel/$d.tar.gz | cut -d' ' -f1")
 	osum=$(x hub sh -c "sha256sum /tmp/rel/crossstream-hub-$v-linux-$other.tar.gz | cut -d' ' -f1")
@@ -322,7 +326,18 @@ sc_update() {
 	x hub grep -q '^installed$' /tmp/update.log || fail "update: -log lacks the result"
 	left=$(x hub sh -c 'ls -d /tmp/crossstream-install-* 2>/dev/null | wc -l')
 	[ "$left" = 0 ] || fail "update: $left unpacked install directories left in /tmp"
-	pass "update: wrong checksum and $other archive refused; -apply ran install.sh + GUI installer, xs-hubd replaced, try-restart asked"
+	udev=/etc/udev/rules.d/77-crossstream-modem.rules
+	x hub cmp -s /tmp/rel-hub/77-crossstream-modem.rules "$udev" || fail "update: udev rule $udev not installed"
+	[ "$(x hub stat -c %a "$udev")" = 644 ] || fail "update: $udev is not 0644"
+	calls=$(x hub cat /tmp/udevadm.log | tr '\n' '|')
+	[ "$calls" = "control --reload|" ] || fail "update: udevadm calls $calls"
+	# Last: it removes the binaries (ip and nft stubbed: the running hub keeps its rules).
+	x hub env PATH=/tmp/stub-un:/tmp/stub:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		sh "/tmp/rel/$d/install.sh" --uninstall >>"$OUT/update.txt" 2>&1 || fail "update: install.sh --uninstall"
+	x hub test -e "$udev" && fail "update: install.sh --uninstall left $udev"
+	calls=$(x hub cat /tmp/udevadm.log | tr '\n' '|')
+	[ "$calls" = "control --reload|control --reload|" ] || fail "update: udevadm calls after --uninstall $calls"
+	pass "update: wrong checksum and $other archive refused; -apply ran install.sh + GUI installer, xs-hubd replaced, try-restart asked, udev rule installed; --uninstall removed it"
 }
 
 # sc_capdrop: relay1's link falls 10x after the paths learned their rates

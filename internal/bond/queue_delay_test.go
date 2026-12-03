@@ -7,7 +7,8 @@ import (
 
 // TestQueueMaxDelayPaths: the send-queue limit follows the RTT of the paths
 // that take queued packets. A 280 ms path that gets no data (guarded, off,
-// capped, sleeping, or a backup while a normal path is up) must not raise
+// capped, sleeping, or a backup while a normal path is up) or only the
+// overflow while far from the best path (overflow-only) must not raise
 // it from 100 ms (1.5 × 40 ms, floor) to 420 ms: in the sim one such idle
 // path made the queue stand ~430 ms and the hotspot's TCP srtt 171 → 329 ms.
 func TestQueueMaxDelayPaths(t *testing.T) {
@@ -21,6 +22,7 @@ func TestQueueMaxDelayPaths(t *testing.T) {
 		{"slow path suspect", func(e *Engine, _, p2 *path) { e.setState(p2, Suspect, t0) }, slow},
 		{"slow path secondary (overflow)", func(e *Engine, _, _ *path) { e.SetPathConfig(2, PathConfig{Priority: Secondary}) }, slow},
 		{"slow path guarded", func(_ *Engine, _, p2 *path) { p2.guarded = true }, QueueMaxDelay},
+		{"slow path overflow-only", func(_ *Engine, _, p2 *path) { p2.overflowOnly = true }, QueueMaxDelay},
 		{"slow path off", func(e *Engine, _, _ *path) { e.SetPathConfig(2, PathConfig{Dir: DirOff}) }, QueueMaxDelay},
 		{"slow path capped", func(e *Engine, _, _ *path) {
 			e.SetPathConfig(2, PathConfig{CapBytes: 1000})

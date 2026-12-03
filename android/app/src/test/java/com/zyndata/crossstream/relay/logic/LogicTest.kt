@@ -257,6 +257,21 @@ class HubsTest {
     }
 
     @Test
+    fun rescanned() {
+        val a = hub("a", "02:00:00:00:00:01")
+        val b = hub("b", "02:00:00:00:00:02")
+        data class Case(val name: String, val before: List<SavedHub>, val after: List<SavedHub>, val want: Set<String>)
+        val cases = listOf(
+            Case("nothing changed", listOf(a, b), listOf(a, b), emptySet()),
+            Case("new hub", listOf(a), listOf(a, b), setOf("b")),
+            Case("scanned again: new code", listOf(a, b), listOf(a.copy(qr = "XSR1.new"), b), setOf("a")),
+            Case("other fields changed", listOf(a), listOf(a.copy(lastSeen = 5, preferred = true)), emptySet()),
+            Case("hub removed", listOf(a, b), listOf(a), emptySet()),
+        )
+        for (cs in cases) assertEquals(cs.name, cs.want, HubPicker.rescanned(cs.before, cs.after))
+    }
+
+    @Test
     fun latestScanDropsEarlierScans() {
         val now = 500_000_000L
         val fresh = SeenAp("02:00:00:00:00:01", "a", -50, now)

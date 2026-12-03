@@ -150,6 +150,10 @@ object HubPicker {
     fun wakeFor(hubs: List<SavedHub>, scan: List<SeenAp>?, cooldownUntil: Map<String, Long>, nowMs: Long): Boolean =
         scan != null && pick(hubs, scan, cooldownUntil, nowMs) != null
 
+    /** Ids of hubs in after that are new or carry a new code (the friend scanned them again). */
+    fun rescanned(before: List<SavedHub>, after: List<SavedHub>): Set<String> =
+        after.filter { h -> before.none { it.id == h.id && it.qr == h.qr } }.map { it.id }.toSet()
+
     /** Ids of saved hubs visible in scan. */
     fun inRange(hubs: List<SavedHub>, scan: List<SeenAp>): Set<String> =
         hubs.filter { h -> scan.any { matches(h, it) } }.map { it.id }.toSet()

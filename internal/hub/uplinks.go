@@ -78,6 +78,10 @@ type uplinkState struct {
 	// serverNet: link id → is its running path on the server's network
 	serverNet map[string]*serverNetInfo
 	routes    map[netip.Addr]*portalRoute // portal hosts routed through a link
+	// netClient is the tunnel client the last serverNetTickLocked saw, since
+	// netClientSince (hairpin.go)
+	netClient      *Client
+	netClientSince time.Time
 }
 
 // openUplinks loads the registry of local links.
@@ -491,7 +495,7 @@ func (d *Daemon) uplinkStatus(rep PathReport, perRelay map[string]int) []UplinkS
 				us.State = UplinkConnecting
 			}
 		}
-		us.SameNetServer = d.sameNetLocked(l.ID, lp)
+		us.SameNetServer = d.sameNetLocked(l.ID, lp, paths[l.PathID])
 		d.mu.Unlock()
 		us.Transport = transportOf(us.Endpoint)
 		us.Captive = d.captiveStatusLocked(l.ID)

@@ -10,7 +10,7 @@ self-hosted, end-to-end encrypted, shared as a Wi-Fi hotspot.**
 ![Platforms](https://img.shields.io/badge/hub-Linux%20%7C%20Windows-informational)
 ![Relay](https://img.shields.io/badge/relay-Android%2010%2B-green)
 
-> **Status:** beta — latest release `v0.12.0`. The field test (real carriers, a day
+> **Status:** beta — latest release `v0.12.1`. The field test (real carriers, a day
 > away from home) is still in progress; `v1.0.0` follows it. Everything below works and is
 > tested in the Docker test environment, and most of it on real phones and laptops —
 > see [Status and limitations](#status-and-limitations) for what is not yet tried on hardware.
@@ -259,7 +259,7 @@ try CrossStream out, not for real use.
 sha256sum -c crossstream-hub-vX.Y.Z-linux-amd64.tar.gz.sha256
 tar -xzf crossstream-hub-vX.Y.Z-linux-amd64.tar.gz
 cd crossstream-hub-vX.Y.Z-linux-amd64
-sudo sh install.sh                       # service, CLI, group "crossstream", polkit rule
+sudo sh install.sh                       # service, CLI, group "crossstream", polkit + udev rules
 sudo sh gui/install.sh bin/xs-hub-gui    # desktop app, menu entry "CrossStream Hub" (amd64 only)
 sudo usermod -aG crossstream $USER       # once, then log out and in again
 ```
@@ -314,10 +314,11 @@ while the laptop is busy; add `-normal-priority` to the service command line to 
 Besides the relay phones, the hub can bond its own internet interfaces: a phone on USB
 tethering (no app needed), Bluetooth PAN, Ethernet, a USB modem or the laptop's SIM. They
 show up switched off under *Local links* in the hub app, or
-`xs-hubctl uplinks`. A USB-tethered Android phone must have its Wi-Fi off.
+`xs-hubctl uplinks`. A USB-tethered Android phone must have its Wi-Fi off, so it cannot run the
+relay app at the same time (the app relays over the hub's Wi-Fi): use a phone one way or the other.
 
 A link behind a login page (hotel, train, café Wi-Fi shared over USB) is detected when it
-comes up or stops working: it shows *Wymaga logowania* and stays out of the bond until you
+comes up or stops working: it shows *Login required* and stays out of the bond until you
 log in. *Log in* in the hub app (or `xs-hubctl uplinks captive <link> -open`) opens the
 login page in your browser through that link; the hub checks again every 30 s for 10 minutes.
 
@@ -338,7 +339,8 @@ itself to the chosen one or else the strongest one in range; when Android gives 
 (location off or not allowed) it goes back to the hub it used last. *Switch to … now* moves to the
 chosen hub at once.
 Pull the main screen down to refresh which hubs are in range right away (Android allows a few
-Wi-Fi scans per two minutes; after that the last scan is shown).
+Wi-Fi scans per two minutes; after that the last scan is shown). With the phone's Wi-Fi off the
+app says *Wi-Fi is off* (screen and notification) and waits until you turn it on.
 App language: English or Polish.
 
 ## Everyday use
@@ -437,7 +439,8 @@ LTE modem, server behind 100 Mb/s upload): 27 Mb/s bonded without and 72 Mb/s wi
 accelerator; plain TCP to the server bonded 2.4–2.6× the best single link; upload (one TCP
 transfer from the hub laptop, `v0.11.1`) 61–63 Mb/s bonded, about 44 of it on the phone; a phone on
 USB tethering stays one link across replugs and, on a 464XLAT (IPv6-only) mobile network, learns
-its smaller packet size within a second (`v0.12.0`). Your results depend on coverage and carriers.
+its smaller packet size within a second (`v0.12.0`); a phone on USB that is still on the server's
+home Wi-Fi shows *Same network as the server* within about 10 s (`v0.12.1`). Your results depend on coverage and carriers.
 
 **Tested only in the Docker test environment so far:** DIRECT fallback with real phones,
 the TCP/WebSocket transport fallback (and its several TCP connections per link), bypass list, port forwarding, usage history and
@@ -489,6 +492,25 @@ Layout: [docs/repo-structure.md](docs/repo-structure.md). Test environment:
 ## Changelog
 
 Highlights of each release, newest first. Every change: [CHANGELOG.md](CHANGELOG.md).
+
+### v0.12.1 — 2026-12-03
+
+- Pairing: the QR code in the hub app always has at least 5 minutes left, so a phone no longer
+  fails to join because the code ran out while it was connecting. Scanning a hub's code again
+  lets the app connect to it at once.
+- Relay app: with the phone's Wi-Fi off it says *Wi-Fi is off* on the screen and in the
+  notification instead of *Looking for your hubs*, and it no longer scans for hubs over and over
+  meanwhile (battery). When the hub's Wi-Fi drops, the app asks Android for it again at once.
+- *Same network as the server* shows about 3 s after a USB-tethered phone's link stops (about
+  10 s on a real phone, before 16–23 s) and 3 s after a new local link starts.
+- Bonding next to a fast link (for example a 15 ms USB or Ethernet link): phones 55–150 ms
+  slower are no longer left out for good — they take the traffic the fast link cannot carry. A
+  slow backup link no longer makes the others wait in the reorder buffer.
+- Linux hub with the Dell DW5811e modem: ModemManager leaves the modem's two unused ports alone
+  (it spent about 30 s probing them when the modem reset; the gain is not measured yet). The new
+  udev rule comes with the hub update.
+- **Upgrade:** no special order (protocol unchanged). Update the server too (Home Assistant:
+  *Update*) for the bonding change on downloads.
 
 ### v0.12.0 — 2026-12-03
 
@@ -560,19 +582,6 @@ Highlights of each release, newest first. Every change: [CHANGELOG.md](CHANGELOG
   the hub reconnects the laptop to the Wi-Fi network the hotspot took it from.
 - **Upgrade:** no special order (protocol unchanged); update the server too (Home Assistant:
   *Update*) for the server fixes.
-
-### v0.10.0 — 2026-11-22
-
-- Hub: a code for another server now always moves the hub to it. If the server's answer gets
-  lost on the way, the hub keeps retrying through the phones (banner "Waiting for the new
-  server to answer", `enroll_pending` in `xs-hubctl status`) instead of staying on the old
-  server in direct mode.
-- Hub: phones no longer switch between UDP and TCP in the middle of an enrollment; when the
-  server does not answer, the hub app suggests trying the same code again.
-- Relay app: pull the main screen down to refresh which hubs are in range, also while
-  sharing is on.
-- Web panel in Home Assistant: the *Kopiuj* button for an enrollment code now works inside the sidebar.
-- **Upgrade:** no special order — `v0.9.0` and `v0.10.0` hubs, servers and phones work together.
 
 ## License
 

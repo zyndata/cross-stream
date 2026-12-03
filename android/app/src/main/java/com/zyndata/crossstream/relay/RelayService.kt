@@ -19,6 +19,8 @@ import com.zyndata.crossstream.core.xscore.Xscore
 import com.zyndata.crossstream.relay.logic.DeviceState
 import com.zyndata.crossstream.relay.logic.HubPicker
 import com.zyndata.crossstream.relay.logic.HubUse
+import com.zyndata.crossstream.relay.logic.HubWifiLink
+import com.zyndata.crossstream.relay.logic.HubWifiWatch
 import com.zyndata.crossstream.relay.logic.RelaySettings
 import com.zyndata.crossstream.relay.logic.SavedHub
 import com.zyndata.crossstream.relay.logic.SeenAp
@@ -70,8 +72,10 @@ class RelayService : LifecycleService() {
     /** The next search joins the chosen hub without waiting for it in a scan. */
     private var forceChosen = false
     @Volatile private var sessionStart = 0L
-    @Volatile private var wifiHandle = 0L
+    @Volatile private var hubWifi = HubWifiLink()
     @Volatile private var wifiUnavailable = false
+    /** Wi-Fi was off when Android rejected the hub's Wi-Fi request: no hub declined anything. */
+    @Volatile private var wifiOffWhenUnavailable = false
     @Volatile private var wifiRssi = 0
     @Volatile private var cellValidated = true
     @Volatile private var cellBadSince: Long? = null
@@ -86,6 +90,9 @@ class RelayService : LifecycleService() {
         lifecycleScope.launch {
             app.repo.hubs.collect { list ->
                 val chosenBefore = hubs.firstOrNull { it.preferred }?.id
+                // A hub scanned again (a new code) is tried at once, not after a cooldown left
+                // by its old code (a rejected code kept a fresh one waiting 5 min, 2026-12-03).
+                HubPicker.rescanned(hubs, list).forEach { cooldown.remove(it) }
                 hubs = list
                 // A new chosen hub during a session: one fresh scan (the friend's tap, no
                 // background work) tells whether it is in range, so the session can move to it.
@@ -114,7 +121,11 @@ class RelayService : LifecycleService() {
     private val scanReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             scans.trySend(Unit)
-            if (searching() && HubPicker.wakeFor(hubs, probe.scanResults(), cooldown, now())) pokes.trySend(Unit)
+            // A refused scan (throttled, Wi-Fi off) is answered at once with the old results;
+            // waking the search on them asked for the next scan right away: ~250 requests a
+            // second while Wi-Fi was off and the cached results showed the hub (2026-12-03).
+            if (!intent.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, true)) return
+            if (searching() && probe.wifiOn() && HubPicker.wakeFor(hubs, probe.scanResults(), cooldown, now())) pokes.trySend(Unit)
             // During a session the results Android gets anyway keep the chosen-hub check current.
             if (inSession()) lastScan = HubPicker.sessionScan(lastScan, probe.scanResults())
         }
@@ -206,23 +217,24 @@ class RelayService : LifecycleService() {
 
     /** One scan; returns the hub to join or waits the backoff and returns null. */
     private suspend fun search(attempt: Int): SavedHub? {
-        publish { it.copy(phase = Phase.SEARCHING, hubId = "", pausedReason = "") }
-        notes.show(RelayStateHolder.flow.value, "")
         val list = hubs
+        // Wi-Fi off: Android rejects the hub's Wi-Fi request at once, which looked like a
+        // declined hub (5 min cooldown, phase 18). Wait for Wi-Fi instead, without a cooldown
+        // and without scan requests (they cannot join anything); the screen and the
+        // notification say Wi-Fi is off instead of "looking for hubs".
+        val wifiOff = list.isNotEmpty() && !probe.wifiOn()
+        publish { it.copy(phase = Phase.SEARCHING, hubId = "", pausedReason = "", wifiOff = wifiOff) }
+        notes.show(RelayStateHolder.flow.value, "")
         if (list.isEmpty()) {
             waitPoke(null)
             return null
         }
-        scans.tryReceive() // drop an older "scan done"
-        val scanStarted = probe.requestScan()
-        // Wi-Fi off: Android rejects the hub's Wi-Fi request at once, which looked like a
-        // declined hub (5 min cooldown, phase 18). Wait for Wi-Fi instead, without a cooldown.
-        if (!probe.wifiOn()) {
-            publish { it.copy(wifiOff = true) }
+        if (wifiOff) {
             waitPoke(WIFI_OFF_CHECK_MS)
             return null
         }
-        publish { it.copy(wifiOff = false) }
+        scans.tryReceive() // drop an older "scan done"
+        val scanStarted = probe.requestScan()
         // Read the results of this scan, not the previous one (the hub was missed for a whole
         // backoff right after it came back, phase 19); Android may throttle the request.
         if (scanStarted) withTimeoutOrNull(SCAN_RESULT_WAIT_MS) { scans.receive() }
@@ -264,9 +276,10 @@ class RelayService : LifecycleService() {
         }
         publish { it.copy(phase = Phase.CONNECTING, hubId = hub.id) }
         app.log.i(TAG, "joining hub ${hub.name}")
-        wifiHandle = 0
+        hubWifi = HubWifiLink()
         wifiUnavailable = false
-        val wifiAskedAt = now()
+        wifiOffWhenUnavailable = false
+        var wifiAskedAt = now()
         cellValidated = false
         cellBadSince = now()
         networks.startCellular()
@@ -293,7 +306,7 @@ class RelayService : LifecycleService() {
         var lastShared = 0L
         var hubBytes = 0L
         var limitsKey: Any = Triple(settings, app.usage.flow.value.periodStart, useOf(hub))
-        var lostSince: Long? = null
+        val wifiWatch = HubWifiWatch(WIFI_LOST_MS, HubNetworks.WIFI_TIMEOUT_MS.toLong())
         var connected = false
         var lastFlush = now()
         var n = 0
@@ -335,21 +348,31 @@ class RelayService : LifecycleService() {
                     return stopAnd(c, Outcome.Again)
                 }
                 if (wifiUnavailable) {
-                    val out = if (!probe.wifiOn()) {
+                    val out = if (wifiOffWhenUnavailable || !probe.wifiOn()) {
                         Outcome.Again
                     } else {
                         Outcome.CooldownFor(HubPicker.unavailableCooldown(t - wifiAskedAt, HubNetworks.WIFI_TIMEOUT_MS.toLong()))
                     }
                     return stopAnd(c, out)
                 }
-                if (wifiHandle == 0L) {
-                    val since = lostSince ?: t.also { lostSince = it }
-                    if (t - since >= if (connected) WIFI_LOST_MS else HubNetworks.WIFI_TIMEOUT_MS + WIFI_LOST_MS) {
+                when (wifiWatch.tick(hubWifi, connected, t)) {
+                    HubWifiWatch.Action.GIVE_UP -> {
                         app.log.i(TAG, "hub Wi-Fi lost")
                         return stopAnd(c, Outcome.Again)
                     }
-                } else {
-                    lostSince = null
+                    HubWifiWatch.Action.REQUEST -> { // Android does not rejoin it by itself
+                        // Wi-Fi off (turned off by the friend): Android would reject the request at
+                        // once, judged as a declined hub (5 min) if Wi-Fi is back by the next tick.
+                        // The search waits for Wi-Fi and shows "Wi-Fi is off" instead.
+                        if (!probe.wifiOn()) {
+                            app.log.i(TAG, "hub Wi-Fi lost: Wi-Fi is off")
+                            return stopAnd(c, Outcome.Again)
+                        }
+                        app.log.i(TAG, "hub Wi-Fi lost, asking for it again")
+                        wifiAskedAt = t
+                        runCatching { networks.startWifi(q) }.onFailure { app.log.w(TAG, "hub Wi-Fi request", it) }
+                    }
+                    HubWifiWatch.Action.WAIT -> Unit
                 }
                 connected = connected || st.connected
                 val phase = if (st.connected) Phase.RELAYING else Phase.CONNECTING
@@ -441,7 +464,7 @@ class RelayService : LifecycleService() {
 
     private val networkListener = object : HubNetworks.Listener {
         override fun onNetwork(kind: String, handle: Long) {
-            if (kind == HubNetworks.KIND_WIFI) wifiHandle = handle
+            if (kind == HubNetworks.KIND_WIFI) hubWifi = hubWifi.reported(handle)
             runCatching { core?.setNetwork(kind, handle) }.onFailure { app.log.w(TAG, "setNetwork", it) }
         }
 
@@ -457,6 +480,7 @@ class RelayService : LifecycleService() {
 
         override fun onWifiUnavailable() {
             app.log.i(TAG, "hub Wi-Fi unavailable (not found or declined)")
+            wifiOffWhenUnavailable = !probe.wifiOn()
             wifiUnavailable = true
         }
     }

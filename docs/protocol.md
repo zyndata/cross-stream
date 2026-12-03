@@ -123,7 +123,7 @@ JSON: {"v":1,"hub":"<hub name>","ssid":"...","bssid":"aa:bb:..","psk":"...",
        "ip":"10.42.0.1","cport":51901,"dport":51902,
        "hpk":"<hub relay-channel static pubkey b64>","tok":"<16 B b64, TTL 10 min>"}
 ```
-QR is regenerated every 10 min and after each successful pairing.
+QR is regenerated after each successful pairing and once less than 5 min of its token is left (a shown code always gives the phone time to join; replaced tokens stay valid until their own expiry).
 
 ### Control channel (TCP 51901)
 - Noise IK, relay = initiator (knows `hpk`). Relay has its own static key (stored on phone).

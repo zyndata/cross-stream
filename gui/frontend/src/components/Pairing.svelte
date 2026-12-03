@@ -1,6 +1,6 @@
 <script>
-  // Pairing QR: refreshed when the code expires (single use, 10 min) and
-  // every 30 s, since a phone that paired consumes the current code.
+  // Pairing QR: read every 30 s; the hub replaces a code with less than 5 min
+  // left and after a pairing (single use). The reload at expiry is a fallback.
   import { onMount } from 'svelte'
   import { api, errorText } from '../lib/api.js'
   import { portal } from '../lib/portal.js'

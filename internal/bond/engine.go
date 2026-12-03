@@ -263,13 +263,17 @@ func (e *Engine) Receive(id uint8, size int, frames []wire.Frame) []wire.Frame {
 	for _, f := range frames {
 		switch f := f.(type) {
 		case *wire.IP:
-			if p != nil {
-				p.rxData += uint64(len(f.Packet))
-			}
+			dups := e.recv.dups
 			if e.recv.onIP(now, f.Seq, f.Packet, e.cfg.Deliver) {
 				// A reliable payload: its stream frames go to the caller.
 				if fs, err := wire.ParseFrames(f.Packet); err == nil {
 					rest = append(rest, fs...)
+				}
+			}
+			if p != nil {
+				p.rxData += uint64(len(f.Packet))
+				if e.recv.dups == dups { // new to the reorder buffer, also if late
+					p.lastFresh = now
 				}
 			}
 		case *wire.Ack:

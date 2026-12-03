@@ -171,12 +171,14 @@ func (e *Engine) dropHead(now time.Time, wait, maxWait time.Duration) bool {
 // frees room once per RTT), within QueueMaxDelay..QueueMaxDelayCap. Like
 // pick it skips guarded, off, capped and sleeping paths, and backup paths
 // while a normal or secondary one is up: one slow idle path held the whole
-// queue up to 0.5 s.
+// queue up to 0.5 s. It also skips overflow-only paths: far from the best
+// path, they would set the drop points for the fast paths' traffic (inner
+// TCP then gets RTOs instead of losses).
 func (e *Engine) queueMaxDelay() time.Duration {
 	var hi [3]time.Duration // by classRank
 	for _, p := range e.order {
 		cls, ok := p.dataClass()
-		if ok && !p.guarded && p.rtt.has && (p.state == Alive || p.state == Suspect) {
+		if ok && !p.guarded && !p.overflowOnly && p.rtt.has && (p.state == Alive || p.state == Suspect) {
 			hi[classRank(cls)] = max(hi[classRank(cls)], p.rtt.srtt)
 		}
 	}
@@ -262,7 +264,11 @@ func (e *Engine) sendPacket(now time.Time, p *path, sp *sentPacket, appLimited b
 // send now. avoid (the path a re-send was lost on) is used only when no
 // other path of the same tier can send. headWait is how long the packet has
 // waited in the queue. rt (min_latency real-time packet) picks the lowest RTT.
-// Guarded paths (RTT far above the best) get no new data.
+// Guarded paths (RTT far above the best) get no new data; overflow-only
+// normal paths (far, but not guarded) go with the secondary ones, and with
+// no normal path the far paths of the class in use take only its overflow
+// (the owner's overflow threshold is for secondary paths next to normal
+// ones, so it does not apply there).
 func (e *Engine) pick(now time.Time, size int, avoid *path, headWait time.Duration, rt bool) *path {
 	var tiers [3][]*path // normal, secondary, backup
 	for _, p := range e.order {
@@ -275,27 +281,24 @@ func (e *Engine) pick(now time.Time, size int, avoid *path, headWait time.Durati
 		default:
 			continue
 		}
-		switch cls {
-		case Normal:
-			tiers[0] = append(tiers[0], p)
-		case Secondary:
-			tiers[1] = append(tiers[1], p)
-		default:
-			tiers[2] = append(tiers[2], p)
-		}
+		t := p.tier(cls)
+		tiers[t] = append(tiers[t], p)
 	}
 	first, overflow := tiers[0], tiers[1]
+	gate := true
 	switch {
 	case len(first) == 0 && len(tiers[1]) > 0:
-		first, overflow = tiers[1], nil
+		first, overflow = splitOverflow(tiers[1])
+		gate = false
 	case len(first) == 0:
-		first, overflow = tiers[2], nil
+		first, overflow = splitOverflow(tiers[2])
+		gate = false
 	}
 	small := !rt && !e.noAggregate && size-IPOverhead <= SmallPacket
 	if best := e.bestSendable(now, first, size, avoid, rt, small); best != nil {
 		return best
 	}
-	if len(overflow) > 0 && e.overflowAllowed(now, first) && saturated(now, first, size, headWait) {
+	if len(overflow) > 0 && (!gate || e.overflowAllowed(now, first)) && saturated(now, first, size, headWait) {
 		return e.bestSendable(now, overflow, size, avoid, rt, small)
 	}
 	return nil

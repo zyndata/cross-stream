@@ -25,7 +25,7 @@ func (e *Engine) Tick() time.Time {
 	if due, _ := e.recv.ackDue(now); due {
 		e.sendAcks(now)
 	}
-	gapEnd := e.recv.tick(now, e.holdTime(), e.cfg.Deliver)
+	gapEnd := e.recv.tick(now, e.holdTime(now), e.cfg.Deliver)
 	e.flush(now)
 	aggDue := e.flushAggDue(now)
 	e.ipLimit.Store(int32(e.ipLimitLocked()))
@@ -265,12 +265,21 @@ func (p *path) ackCopy() bool {
 	return ok && cls == Normal && p.state == Alive
 }
 
-// holdTime is the reorder hold for the current path RTTs.
-func (e *Engine) holdTime() time.Duration {
+// holdDataWindow: a path this engine guards still counts for the reorder
+// hold this long after it delivered a packet the reorder buffer had not
+// seen (see holdTime).
+const holdDataWindow = time.Second
+
+// holdTime is the reorder hold for the current path RTTs. It skips paths
+// this engine guards, unless one delivered new data within holdDataWindow:
+// each end guards by its own RTTs and rule (an older peer has another), so
+// the peer may send on a path guarded here, and its packets must not all
+// arrive after the hold.
+func (e *Engine) holdTime(now time.Time) time.Duration {
 	var lo, hi time.Duration
 	found := false
 	for _, p := range e.order {
-		if p.state == Dead || !p.rtt.has || p.guarded {
+		if p.state == Dead || !p.rtt.has || (p.guarded && now.Sub(p.lastFresh) > holdDataWindow) {
 			continue
 		}
 		s := p.rtt.srtt

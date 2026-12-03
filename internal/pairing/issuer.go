@@ -12,13 +12,19 @@ import (
 // TokenTTL is how long a pairing token (and the QR showing it) is valid.
 const TokenTTL = 10 * time.Minute
 
+// MinTokenLeft is the least validity a code handed out by Current has: an
+// older one is replaced, so a phone that scans it has time to join (a code
+// scanned with seconds left expired before the phone reached the hub).
+const MinTokenLeft = TokenTTL / 2
+
 // ErrToken is returned when a pairing token is unknown, used or expired.
 var ErrToken = errors.New("pairing: bad token")
 
 // Issuer hands out the current pairing code. Each code carries a fresh
-// single-use token valid for TokenTTL; a new code is made when the current
-// one expires and after every successful pairing. Older unused tokens stay
-// valid until they expire. Safe for concurrent use.
+// single-use token valid for TokenTTL; Current makes a new code once the
+// current one has less than MinTokenLeft left or was spent by a pairing, and
+// SetWiFi and Rotate make one on demand. Replaced unused tokens stay valid
+// until they expire. Safe for concurrent use.
 type Issuer struct {
 	mu      sync.Mutex
 	now     func() time.Time
@@ -38,11 +44,12 @@ func NewIssuer(base Payload, now func() time.Time) *Issuer {
 }
 
 // Current returns the current code and its expiry, making a new one first if
-// there is none or it has expired.
+// there is none or it has less than MinTokenLeft left (the replaced token
+// stays valid until it expires).
 func (i *Issuer) Current() (Payload, time.Time, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.cur.Tok == "" || !i.now().Before(i.expires) {
+	if i.cur.Tok == "" || i.expires.Sub(i.now()) < MinTokenLeft {
 		if err := i.rotateLocked(); err != nil {
 			return Payload{}, time.Time{}, err
 		}

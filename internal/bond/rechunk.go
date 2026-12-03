@@ -17,19 +17,29 @@ const streamDataHeader = wire.FrameHeaderLen + 12
 
 // reliableFit is the largest outer datagram a reliable payload can count
 // on: the largest MTU (MinPathMTU while unprobed) among the live, unguarded
-// paths of the first class pick tries (normal, else secondary, else
-// backup). 0 means no such path: nothing to fit, wait for one.
+// paths of the first tier pick tries (normal, else overflow: secondary and
+// overflow-only normal paths, else backup; in a fallback tier the paths that
+// are not overflow-only, as pick takes them). 0 means no such path: nothing
+// to fit, wait for one.
 func (e *Engine) reliableFit() int {
-	var fit [3]int // by classRank
+	var fit, near [3]int // by tier: every live unguarded path, those not overflow-only
 	for _, p := range e.order {
 		cls, ok := p.dataClass()
 		if !ok || p.guarded || p.state == Dead {
 			continue
 		}
-		fit[classRank(cls)] = max(fit[classRank(cls)], p.maxDatagram())
+		t := p.tier(cls)
+		fit[t] = max(fit[t], p.maxDatagram())
+		if !p.overflowOnly {
+			near[t] = max(near[t], p.maxDatagram())
+		}
 	}
-	for _, f := range fit {
-		if f > 0 {
+	for t, f := range fit {
+		switch {
+		case f == 0:
+		case t > 0 && near[t] > 0:
+			return near[t]
+		default:
 			return f
 		}
 	}

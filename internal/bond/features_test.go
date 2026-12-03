@@ -318,10 +318,10 @@ func TestAggregationRespectsMTU(t *testing.T) {
 }
 
 func TestQualityGuards(t *testing.T) {
-	te := newTestEngine(t, 50*time.Millisecond, 200*time.Millisecond)
+	te := newTestEngine(t, 50*time.Millisecond, 250*time.Millisecond)
 	te.e.Tick()
 	if st := te.e.Stats(); !st.Paths[1].Guarded || st.Paths[0].Guarded {
-		t.Fatalf("guarded %v/%v, want path 2 (4× the best RTT)", st.Paths[0].Guarded, st.Paths[1].Guarded)
+		t.Fatalf("guarded %v/%v, want path 2 (200 ms above the best RTT)", st.Paths[0].Guarded, st.Paths[1].Guarded)
 	}
 	te.e.SetAggregation(false)
 	for range 50 {
@@ -330,7 +330,7 @@ func TestQualityGuards(t *testing.T) {
 	if n, _ := te.ipFrames(2); n != 0 {
 		t.Fatalf("guarded path got %d data packets", n)
 	}
-	if hold := te.e.holdTime(); hold != holdTime(50*time.Millisecond, 50*time.Millisecond) {
+	if hold := te.e.holdTime(te.now); hold != holdTime(50*time.Millisecond, 50*time.Millisecond) {
 		t.Errorf("hold %v counts the guarded path", hold)
 	}
 	te.e.SetRedundancy(RedundancyOn)
@@ -339,14 +339,14 @@ func TestQualityGuards(t *testing.T) {
 	if n, _ := te.ipFrames(2); n == 0 {
 		t.Fatal("guarded path got no redundant copy")
 	}
-	// hysteresis: released only below 0.8 × the limit (150 ms → 120 ms)
+	// hysteresis: released only below 0.8 × the limit (50 + 175 ms → 180 ms)
 	p := te.e.paths[2]
-	p.rtt.srtt = 140 * time.Millisecond
+	p.rtt.srtt = 200 * time.Millisecond
 	te.e.Tick()
 	if !p.guarded {
 		t.Fatal("released inside the hysteresis band")
 	}
-	p.rtt.srtt = 110 * time.Millisecond
+	p.rtt.srtt = 170 * time.Millisecond
 	te.e.Tick()
 	if p.guarded {
 		t.Fatal("still guarded below the release threshold")

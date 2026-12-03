@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/zyndata/cross-stream/internal/bond"
 	"github.com/zyndata/cross-stream/internal/hub/uplink"
 	"github.com/zyndata/cross-stream/internal/wire"
 )
@@ -16,11 +17,19 @@ import (
 // USB-tethered phone still on the server's home Wi-Fi, the hub on the
 // server's LAN) cannot reach the server when that router has no hairpin NAT:
 // the path never comes alive. When a path has not been alive for
-// CaptiveFailAfter, the hub asks a STUN server through the link for its
-// public IPv4 and compares it with the server endpoint's addresses
-// (UplinkStatus.SameNetServer). Rechecked every CaptiveRecheck while it
-// matches; dropped when the path comes alive or stops. Off with the captive
-// probe (-captive-url off).
+// ServerNetAfter (see serverNetFrom) or CaptiveFailAfter, the hub asks a
+// STUN server through the link for its public IPv4 and compares it with the
+// server endpoint's addresses (UplinkStatus.SameNetServer). A check before
+// CaptiveFailAfter is followed by one at CaptiveFailAfter; rechecked every
+// CaptiveRecheck while it matches; dropped when the path comes alive or
+// stops, and never shown for an ALIVE path. Off with the captive probe
+// (-captive-url off).
+
+// ServerNetAfter is how long a path waits, not alive, before its public IP
+// is checked when it has not been ALIVE since it started or is a phone's
+// tether: past a first handshake that is merely slow (cold LTE: 1–3 s; a
+// link on another network is never flagged anyway).
+const ServerNetAfter = 3 * time.Second
 
 // serverNetInfo is the last check of one running local path (upMu).
 type serverNetInfo struct {
@@ -28,6 +37,7 @@ type serverNetInfo struct {
 	checking bool
 	checked  time.Time
 	same     bool
+	retry    bool // the last check was before CaptiveFailAfter: once more then
 }
 
 // serverNetHint is the xs-hubctl status warning (terminal tools: English).
@@ -49,27 +59,26 @@ func (d *Daemon) serverNetTickLocked(lps []*localPath, alive map[uint8]bool, now
 			delete(d.up.serverNet, id)
 		}
 	}
-	if d.captiveOff() || d.ctx == nil {
-		return
+	if c := d.client.Load(); c != d.up.netClient {
+		d.up.netClient, d.up.netClientSince = c, now
 	}
+	off := d.captiveOff() || d.ctx == nil
 	for _, lp := range lps {
 		ni := d.up.serverNet[lp.id]
 		if alive[lp.pid] {
+			lp.wasAlive = true
 			if ni != nil && ni.same {
 				d.log.Info("local uplink no longer on the server's network", "uplink", lp.id, "iface", lp.iface)
 			}
 			delete(d.up.serverNet, lp.id)
 			continue
 		}
-		if lp.badSince.IsZero() || now.Sub(lp.badSince) < CaptiveFailAfter {
+		if off || !serverNetDue(lp, ni, d.serverNetFrom(lp), now) {
 			continue
 		}
 		if ni == nil {
 			ni = &serverNetInfo{lp: lp}
 			d.up.serverNet[lp.id] = ni
-		}
-		if ni.checking || (!ni.checked.IsZero() && (!ni.same || now.Sub(ni.checked) < CaptiveRecheck)) {
-			continue
 		}
 		d.mu.Lock()
 		uri := lp.ep
@@ -77,6 +86,7 @@ func (d *Daemon) serverNetTickLocked(lps []*localPath, alive map[uint8]bool, now
 		if uri == "" {
 			continue
 		}
+		early := now.Sub(lp.badSince) < CaptiveFailAfter
 		ni.checking = true
 		go func() {
 			same, err := d.sameNetAsServer(d.ctx, lp.iface, uri)
@@ -85,7 +95,7 @@ func (d *Daemon) serverNetTickLocked(lps []*localPath, alive map[uint8]bool, now
 			if d.up.serverNet[lp.id] != ni {
 				return // the path stopped or came alive meanwhile
 			}
-			ni.checking, ni.checked = false, now
+			ni.checking, ni.checked, ni.retry = false, now, early
 			if err != nil {
 				d.log.Debug("local uplink public IP check", "uplink", lp.id, "iface", lp.iface, "err", err)
 				return
@@ -95,6 +105,54 @@ func (d *Daemon) serverNetTickLocked(lps []*localPath, alive map[uint8]bool, now
 			}
 			ni.same = same
 		}()
+	}
+}
+
+// serverNetFrom is when ServerNetAfter starts for lp, not alive now (upMu
+// held; zero: CaptiveFailAfter only). A path that was ALIVE waits
+// CaptiveFailAfter, so a server restart or a short drop of the hub on the
+// server's LAN with hairpin NAT does not flash the warning, except a
+// phone's USB tether: the phone's Wi-Fi turned on changes its upstream under
+// the same interface and address, and its path, ALIVE until then, just
+// dies. Counted from the first tick that saw the tunnel client: a hub start
+// (BONDED ~4 s after it) is not a path slow to connect.
+func (d *Daemon) serverNetFrom(lp *localPath) time.Time {
+	if d.up.netClient == nil || (lp.wasAlive && !phoneTether(lp.kind, d.up.present[lp.id].Driver)) {
+		return time.Time{}
+	}
+	if lp.badSince.After(d.up.netClientSince) {
+		return lp.badSince
+	}
+	return d.up.netClientSince
+}
+
+// phoneTetherDrivers are the kernel drivers of a phone's USB tether (Android
+// RNDIS or NCM, iPhone). A USB Ethernet adapter or dock (r8152, ax88179,
+// cdc_ether) is KindUSB too but is a wired link: it waits CaptiveFailAfter.
+var phoneTetherDrivers = []string{"rndis_host", "cdc_ncm", "ipheth"}
+
+// phoneTether reports a link that shares a phone's connection over USB: the
+// phone's Wi-Fi when it is on, its mobile data otherwise. Bluetooth tethers
+// are left out: a Bluetooth link is a backup by default and its path sleeps
+// when idle, which counts as not alive here.
+func phoneTether(k uplink.Kind, driver string) bool {
+	return k == uplink.KindUSB && slices.Contains(phoneTetherDrivers, driver)
+}
+
+// serverNetDue reports whether the public IP of lp, not alive now, is to be
+// checked (ni: its last check, nil = none; from: serverNetFrom).
+func serverNetDue(lp *localPath, ni *serverNetInfo, from, now time.Time) bool {
+	if lp.badSince.IsZero() || (ni != nil && ni.checking) {
+		return false
+	}
+	bad := now.Sub(lp.badSince)
+	switch {
+	case ni == nil || ni.checked.IsZero():
+		return bad >= CaptiveFailAfter || (!from.IsZero() && now.Sub(from) >= ServerNetAfter)
+	case ni.same:
+		return now.Sub(ni.checked) >= CaptiveRecheck
+	default: // a clean or failed result: once more at CaptiveFailAfter if it was early
+		return ni.retry && bad >= CaptiveFailAfter
 	}
 }
 
@@ -120,10 +178,12 @@ func (d *Daemon) sameNetAsServer(ctx context.Context, iface, uri string) (bool, 
 	return slices.ContainsFunc(server, func(a netip.Addr) bool { return a.Unmap() == pub.Unmap() }), nil
 }
 
-// sameNetLocked reports the check of link id's running path lp (upMu held).
-func (d *Daemon) sameNetLocked(id string, lp *localPath) bool {
+// sameNetLocked reports the check of link id's running path lp, whose bond
+// path is p (upMu held). An ALIVE path reaches the server: a check that
+// ended just after it came alive is dropped on the next tick, not shown.
+func (d *Daemon) sameNetLocked(id string, lp *localPath, p bond.PathStats) bool {
 	ni := d.up.serverNet[id]
-	return lp != nil && ni != nil && ni.lp == lp && ni.same
+	return lp != nil && ni != nil && ni.lp == lp && ni.same && p.State != bond.Alive.String()
 }
 
 // serverNetWarnings are the status warnings of links on the server's network.

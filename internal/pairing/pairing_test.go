@@ -171,6 +171,49 @@ func TestIssuer(t *testing.T) {
 	}
 }
 
+// Current never hands out a code with less than MinTokenLeft left; the code
+// it replaces still pairs until its own expiry.
+func TestIssuerFreshCode(t *testing.T) {
+	tests := []struct {
+		name  string
+		after time.Duration
+		fresh bool
+	}{
+		{"just made", 0, false},
+		{"half its time left", TokenTTL - MinTokenLeft, false},
+		{"less than half left", TokenTTL - MinTokenLeft + time.Second, true},
+		{"one second left", TokenTTL - time.Second, true},
+		{"expired", TokenTTL, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &clock{t: time.Unix(1_700_000_000, 0)}
+			base := validPayload(t)
+			base.Tok = ""
+			is := NewIssuer(base, c.now)
+			p1, _, err := is.Current()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.t = c.t.Add(tt.after)
+			p2, exp, err := is.Current()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p2.Tok != p1.Tok; got != tt.fresh {
+				t.Fatalf("new code %v, want %v", got, tt.fresh)
+			}
+			if left := exp.Sub(c.t); left < MinTokenLeft {
+				t.Fatalf("code handed out with %v left", left)
+			}
+			err = is.Consume(p1.Tok)
+			if expired := tt.after >= TokenTTL; expired != errors.Is(err, ErrToken) {
+				t.Fatalf("old token after %v: %v", tt.after, err)
+			}
+		})
+	}
+}
+
 func TestRegistry(t *testing.T) {
 	dir := t.TempDir()
 	c := &clock{t: time.Unix(1_700_000_000, 0)}

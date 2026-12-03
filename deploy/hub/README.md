@@ -13,7 +13,8 @@ Requirements: NetworkManager (`apt install network-manager` on server installs),
 ```sh
 make build
 sudo sh deploy/hub/install.sh          # binaries, group crossstream, unit, /etc/default/xs-hubd,
-                                       # polkit rule; asks about iPhone USB tethering packages
+                                       # polkit rule, udev rule for the Dell DW5811e modem;
+                                       # asks about iPhone USB tethering packages
 sudo systemctl start xs-hubd           # the Wi-Fi card becomes the hotspot
 xs-hubctl hotspot                      # SSID, password, band/channel in use, warnings
 xs-hubctl pair-qr                      # scan with the relay app / xs-relaysim

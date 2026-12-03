@@ -1,0 +1,23 @@
+# CrossStream hub (installed by deploy/hub/install.sh into /etc/udev/rules.d):
+# ModemManager skips the serial ports of the Dell DW5811e WWAN card (Sierra
+# EM7455, USB 413c:81b6, driver qcserial) that it never uses. It drives the
+# card over MBIM (cdc-wdm) plus the AT port on interface 03; probing the
+# other two cost ~30 s of every re-enumeration before it gave them up
+# ("could not grab port ...: unhandled port type").
+#  if 00: diag/DM (QCDM) - ignored
+#  if 02: NMEA (GPS)     - ignored
+#  if 03: AT             - kept
+# Matched by vendor/product and USB interface number, never by ttyUSB name.
+# Takes effect from the card's next plug-in (re-enumeration) or reboot.
+
+ACTION!="add|change|move|bind", GOTO="crossstream_modem_end"
+SUBSYSTEM!="tty", GOTO="crossstream_modem_end"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="413c", ATTRS{idProduct}=="81b6", GOTO="crossstream_modem_dw5811e"
+GOTO="crossstream_modem_end"
+
+LABEL="crossstream_modem_dw5811e"
+SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="?*", ENV{.XS_USBIFNUM}="$attr{bInterfaceNumber}"
+ENV{.XS_USBIFNUM}=="00", ENV{ID_MM_PORT_IGNORE}="1"
+ENV{.XS_USBIFNUM}=="02", ENV{ID_MM_PORT_IGNORE}="1"
+
+LABEL="crossstream_modem_end"

@@ -293,7 +293,7 @@ private fun statusText(state: RelayUiState, enabled: Boolean, hubs: List<SavedHu
     val name = hubs.firstOrNull { it.id == state.hubId }?.shownName.orEmpty()
     return when {
         !enabled -> stringResource(R.string.status_off)
-        state.wifiOff -> stringResource(R.string.status_wifi_off)
+        state.waitingForWifi -> stringResource(R.string.status_wifi_off)
         state.phase == Phase.RELAYING -> stringResource(R.string.notif_relaying, name)
         state.phase == Phase.CONNECTING -> stringResource(R.string.notif_connecting, name)
         state.phase == Phase.PAUSED ->

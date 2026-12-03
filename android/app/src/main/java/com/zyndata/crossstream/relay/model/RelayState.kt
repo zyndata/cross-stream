@@ -28,6 +28,9 @@ data class RelayUiState(
     val lastStop: String = "",
 ) {
     val serviceRunning: Boolean get() = phase != Phase.OFF
+
+    /** Searching with Wi-Fi off finds nothing: the screen and the notification say so, not "looking for hubs". */
+    val waitingForWifi: Boolean get() = phase == Phase.SEARCHING && wifiOff
 }
 
 /** Process-wide relay state shared by the service and the UI. */

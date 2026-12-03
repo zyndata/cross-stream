@@ -286,8 +286,11 @@ func (r *receiver) acks(now time.Time) []wire.Frame {
 	return out
 }
 
+// holdSpreadSlack is added to twice the RTT spread in holdTime.
+const holdSpreadSlack = 20 * time.Millisecond
+
 // holdTime is the reorder hold (decisions.md phase 04).
 func holdTime(minSRTT, maxSRTT time.Duration) time.Duration {
-	h := max(2*(maxSRTT-minSRTT)+20*time.Millisecond, maxSRTT*3/2+30*time.Millisecond)
+	h := max(2*(maxSRTT-minSRTT)+holdSpreadSlack, maxSRTT*3/2+30*time.Millisecond)
 	return min(h, MaxHold)
 }

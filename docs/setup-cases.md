@@ -52,6 +52,13 @@ Each item says which phase uses it. Keep entries short; add our own field findin
   nft drops `iifname <hotspot> ip daddr <server IPs>`; a USB-tethered phone that is also
   on our hotspot then fails cleanly instead of looping through the tunnel.
 - Carriers can detect USB/Wi-Fi tethering by TTL; optional `ip ttl set 65` per uplink.
+- Slow modem recovery (Dell DW5811e = Sierra EM7455, USB `413c:81b6`): after a re-enumeration
+  ModemManager spent ~30 s of a 47 s recovery probing `qcserial` ports it cannot use (diag on
+  USB interface 00, NMEA on 02; it drives the card over MBIM plus the AT port on 03).
+  `install.sh` installs `/etc/udev/rules.d/77-crossstream-modem.rules` (`ID_MM_PORT_IGNORE=1`
+  on interfaces 00 and 02, matched by vendor/product and interface number, not `ttyUSB` name)
+  and reloads udev rules without a trigger, so it applies from the next re-enumeration or
+  reboot; `--uninstall` removes it.
 
 ## 3. Friend's phone (phases 07–08, 11)
 - One phone = one cellular path. Dual-SIM phones use only one data SIM at a time

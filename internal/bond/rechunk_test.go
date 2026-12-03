@@ -172,7 +172,7 @@ func TestRechunkQueuedReliable(t *testing.T) {
 		mtus    []int // per path, 0 = not probed
 		prio2   Priority
 		dead2   bool
-		rtt2    time.Duration // 200 ms: guarded
+		rtt2    time.Duration // 200 ms: guarded; 100 ms: overflow only (far from 20 ms)
 		wantMax int           // largest reliable payload sent
 	}{
 		{"small path", []int{MinPathMTU}, Normal, false, 0, MinTunnelMTU},
@@ -180,6 +180,7 @@ func TestRechunkQueuedReliable(t *testing.T) {
 		{"bigger path", []int{MinPathMTU, 1452}, Normal, false, 0, DefaultTunnelMTU},
 		{"bigger path dead", []int{MinPathMTU, 1452}, Normal, true, 0, MinTunnelMTU},
 		{"bigger path guarded", []int{MinPathMTU, 1452}, Normal, false, 200 * time.Millisecond, MinTunnelMTU},
+		{"bigger path overflow only", []int{MinPathMTU, 1452}, Normal, false, 100 * time.Millisecond, MinTunnelMTU},
 		{"bigger path is a backup", []int{MinPathMTU, 1452}, Backup, false, 0, MinTunnelMTU},
 		{"1340 path", []int{1340}, Normal, false, 0, 1340 - IPOverhead},
 	}

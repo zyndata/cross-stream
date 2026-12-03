@@ -96,6 +96,8 @@
     <string name="notif_searching">Looking for your hubs…</string>
     <string name="notif_paused">Paused: %1$s</string>
     <string name="notif_shared">Shared %1$s this session</string>
+    <string name="notif_wifi_off">Wi-Fi is off</string>
+    <string name="notif_wifi_off_text">Turn it on to share data</string>
     <string name="notif_stopped">Sharing off: %1$s</string>
     <string name="notif_stopped_text">Turn it on again in the app when you want to share.</string>
     <string name="reason_limit">data limit reached</string>
